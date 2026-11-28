@@ -1,0 +1,18 @@
+# Build outputs & intermediate files (keep final Vice_Mod_Menu.elf tracked)
+build/
+*.o
+*.d
+*.bin
+*.elf
+!Vice_Mod_Menu.elf
+
+# Reference folders, native databases, dumps, logs, and screenshots
+natives/
+*.json
+*.dmp
+*.prosperodmp
+*.log
+*.jpg
+*.jpeg
+*.png
+.DS_Store
