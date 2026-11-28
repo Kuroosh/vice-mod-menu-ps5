@@ -12,7 +12,4 @@ natives/
 *.dmp
 *.prosperodmp
 *.log
-*.jpg
-*.jpeg
-*.png
 .DS_Store
