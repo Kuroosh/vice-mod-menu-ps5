@@ -5,7 +5,17 @@
 <img src="assets/3.jpg" alt="GPU Mod Menu Ingame auf PS5" width="720" />
 ## Vice Mod Menu Free (PS5)
 
-A standalone PS5 payload (`Vice_Mod_Menu.elf`) for **Grand Theft Auto VI** (`PPSA38500`, Version `01.002.001`) on PS5 Firmware `12.20`. Renders a flicker-free **Miami Vice Neon** hardware overlay directly inside the game via a **GPU/DCB render path** (`PACKET3_DMA_DATA` in `DcbSetFlipHook`) with HDR10 & SDR auto-detection, persistent JSON settings, and integrated `VI-Patch` toggles.
+A standalone PS5 payload (`Vice_Mod_Menu.elf`) for **Grand Theft Auto VI** (`PPSA38500`, Version `01.002.001`) tested on PS5 Firmwares `12.20` and `13.60`. Renders a flicker-free **Miami Vice Neon** hardware overlay on the right side of the screen directly inside the game via a **GPU/DCB render path** (`PACKET3_DMA_DATA` in `DcbSetFlipHook`) with HDR10 & SDR auto-detection, tiered `WC_GARLIC` DirectMemory allocation, shader-guarded swapchain buffer verification, persistent JSON settings, and integrated `VI-Patch` toggles.
+
+---
+
+## PS5 Firmware Compatibility (`PPSA38500 v01.002.001`)
+
+| PS5 Firmware | Mod / Cheat Status | Notes |
+|---|---|---|
+| **12.20** | **Tested / Working** | Fully tested baseline (cheats, `VI-Patch`, GPU/DCB overlay) |
+| **13.60** | **Tested / Working** | Verified stable after FW `13.60` tiered DirectMemory, shader-guard & swapchain buffer discovery fixes |
+| **Other Firmwares** *(e.g. `< 12.20`, `12.40`–`13.50`, `> 13.60`)* | **Untested** | May require different offsets or buffer layouts; no guarantees on untested firmware versions |
 
 ---
 
@@ -13,8 +23,9 @@ A standalone PS5 payload (`Vice_Mod_Menu.elf`) for **Grand Theft Auto VI** (`PPS
 
 - **Pure GPU/DCB Overlay (`VICE_ENABLE_CPU_BLIT = 0`)**:
   - No asynchronous CPU writes into active swapchain framebuffers.
-  - Allocates a dedicated `2.5 MB` (`0x280000`) GPU+CPU-mapped buffer (`sceKernelAllocateDirectMemory` / `sceKernelMapDirectMemory`, with `sceKernelMapFlexibleMemory` fallback) aligned to PS5 `128×128` 64 KB macro-tiles (`1024×640` at `X=2560, Y=256`).
-  - **`snapshotSeq` Caching**: Pixels are only re-rendered into the GPU buffer when the menu snapshot changes; steady frames only enqueue 5 lightweight PM4 `PACKET3_DMA_DATA` packets (`140` bytes total).
+  - Allocates a `WC_GARLIC` GPU+CPU DirectMemory buffer with adaptive size tiers (`Tier 0`: `1024×640` / `0x280000`, `Tier 1`: `640×384` / `0x0F0000`, `Tier 2`: `512×256` / `0x080000`, `Tier 3`: `512×128` / `0x040000`) aligned to PS5 `128×128` 64 KB macro-tiles at the right edge of the 4K framebuffer (`X = 3840 - tilesW × 128`, `Y = 256`).
+  - **Shader-Guard & Swapchain Discovery**: Rejects memory ranges containing AMD RDNA2/GCN shader markers (`S_ENDPGM` / `S_WAITCNT`) or PM4/pointer tables, and verifies true display swapchain targets before enabling GPU DMA.
+  - **`snapshotSeq` Caching**: Pixels are only re-rendered into the GPU buffer when the menu snapshot changes; steady frames only enqueue lightweight PM4 `PACKET3_DMA_DATA` packets (7 Dwords / 28 bytes per tile row).
   - **DCB Bounds Protection**: Enqueued into the active Flip-DCB right before `sceAgcDcbSetFlip` after verifying the DCB cursor (`+0x10`) and available ring headroom (`+0x120` bytes reserve for `sceAgcDcbSetFlip`), preventing ring overflows, GPU faults, and gameplay light/shadow flickering.
 - **Safe Re-Inject**:
   - Uses a `0x1800`-byte RX code cave (`0x08F6A800`), disarms `ready` and restores GOT hooks with a `50 ms` drain before updating the cave stub, and reuses an already-allocated GPU overlay buffer on re-attach.
@@ -86,6 +97,12 @@ Monitor diagnostic logs (PID lookup, version check, GOT hooks, `GpuDma` buffer a
 A **Paid Version** with significantly more features, expanded modding tools, VIP updates, and priority support is releasing soon!
 
 Join our Discord for news, updates, and early access: **https://discord.gg/qREf3Kepmb**
+
+---
+
+## Credits
+
+- **HoldMySocks** ([github.com/holdmysocks](https://github.com/holdmysocks)) — Special thanks for performing the first PS5 Firmware `13.60` tests and helping stabilize and bring up the mod menu cleanly on FW `13.60`.
 
 ---
 

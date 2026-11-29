@@ -139,7 +139,7 @@ bool Toggle(const char *text, bool *value) {
   if (changed) {
     *value = !*value;
   }
-  snprintf(it->value, sizeof(it->value), "%s", *value ? "[ON]" : "[OFF]");
+  snprintf(it->value, sizeof(it->value), "%s", *value ? "ON" : "OFF");
   return changed;
 }
 
@@ -465,6 +465,24 @@ void RootPage() {
 static CaveIpc::OverlaySnapshot g_lastSnap{};
 static bool g_hasLastSnap = false;
 
+static void FitFieldChars(char *buf, size_t bufCap, size_t maxChars) {
+  if (!buf || bufCap == 0) {
+    return;
+  }
+  if (maxChars >= bufCap) {
+    maxChars = bufCap - 1;
+  }
+  const size_t cur = strlen(buf);
+  if (cur <= maxChars) {
+    return;
+  }
+  if (maxChars >= 3) {
+    buf[maxChars - 2] = '.';
+    buf[maxChars - 1] = '.';
+  }
+  buf[maxChars] = '\0';
+}
+
 void PublishSnapshot() {
   const auto &target = Injector::GetTarget();
   if (!Injector::IsReady() || !target.sharedAddr) {
@@ -483,39 +501,90 @@ void PublishSnapshot() {
     return;
   }
 
+  struct TierMetrics {
+    uint32_t width;
+    uint32_t padX;
+    uint32_t scale;
+    uint32_t titleScale;
+    uint32_t subScale;
+  };
+  static constexpr TierMetrics kTierMetrics[4] = {
+      {1024u, 24u, 3u, 5u, 3u},
+      {640u, 20u, 2u, 3u, 2u},
+      {512u, 16u, 2u, 3u, 1u},
+      {512u, 16u, 1u, 2u, 1u},
+  };
+  uint32_t tierIdx = 0;
+  Injector::ReadValue(
+      target.sharedAddr + offsetof(CaveIpc::SharedState, gpuRenderTier),
+      tierIdx);
+  if (tierIdx > 3u) {
+    tierIdx = 0u;
+  }
+  const TierMetrics &tm = kTierMetrics[tierIdx];
+  const uint32_t innerPx = tm.width - 2u * tm.padX;
+  const uint32_t rowGlyph = 8u * tm.scale;
+  const uint32_t subGlyph = 8u * tm.subScale;
+  const uint32_t titleGlyph = 8u * tm.titleScale;
+
   CaveIpc::OverlaySnapshot snap{};
   snap.menuOpen = 1;
   snap.busy = 0;
-  snprintf(snap.title, sizeof(snap.title), "VICE MOD MENU FREE");
+  snprintf(snap.title, sizeof(snap.title), "VICE MOD MENU");
   if (g_depth == 0) {
-    snprintf(snap.subtitle, sizeof(snap.subtitle), "PS5 FW 12.20 | L3 + R3");
+    snprintf(snap.subtitle, sizeof(snap.subtitle),
+             "HOME  |  PPSA38500  |  L3+R3");
   } else {
-    snprintf(snap.subtitle, sizeof(snap.subtitle), "%s",
+    snprintf(snap.subtitle, sizeof(snap.subtitle), "HOME > %s",
              g_stack[g_depth].title);
+  }
+  FitFieldChars(snap.title, sizeof(snap.title), innerPx / titleGlyph);
+  FitFieldChars(snap.subtitle, sizeof(snap.subtitle), innerPx / subGlyph);
+
+  uint32_t maxRowsRaw = 0;
+  int maxVis = CaveIpc::kMaxRows;
+  if (Injector::ReadValue(
+          target.sharedAddr + offsetof(CaveIpc::SharedState, gpuMaxRows),
+          maxRowsRaw) &&
+      maxRowsRaw >= 1u && maxRowsRaw <= static_cast<uint32_t>(CaveIpc::kMaxRows)) {
+    maxVis = static_cast<int>(maxRowsRaw);
   }
 
   const int selected = g_stack[g_depth].selected;
-  const int first =
-      selected >= CaveIpc::kMaxRows ? (selected - CaveIpc::kMaxRows + 1) : 0;
+  const int first = selected >= maxVis ? (selected - maxVis + 1) : 0;
   int visible = g_count - first;
-  if (visible > CaveIpc::kMaxRows)
-    visible = CaveIpc::kMaxRows;
+  if (visible > maxVis)
+    visible = maxVis;
   if (visible < 0)
     visible = 0;
 
   snap.count = visible;
   snap.selected = selected;
   snap.first = first;
-  snprintf(snap.footer, sizeof(snap.footer), "%d/%d  [X] OK  [O] Back",
+  snprintf(snap.footer, sizeof(snap.footer), "[X] OK  [O] Back  [</>] Adj");
+  snprintf(snap.counter, sizeof(snap.counter), "%d/%d",
            g_count ? (selected + 1) : 0, g_count);
   snprintf(snap.promoFooter, sizeof(snap.promoFooter),
-           "Premium: discord.gg/qREf3Kepmb");
+           "Paid soon: discord.gg/qREf3Kepmb");
+  const uint32_t counterPx =
+      static_cast<uint32_t>(strlen(snap.counter)) * subGlyph + 16u;
+  const uint32_t footMaxPx =
+      (innerPx > counterPx) ? (innerPx - counterPx) : 0u;
+  FitFieldChars(snap.footer, sizeof(snap.footer), footMaxPx / subGlyph);
+  FitFieldChars(snap.promoFooter, sizeof(snap.promoFooter),
+                innerPx / subGlyph);
 
   for (int i = 0; i < visible; ++i) {
     snprintf(snap.rows[i].text, sizeof(snap.rows[i].text), "%s",
              g_items[first + i].text);
     snprintf(snap.rows[i].value, sizeof(snap.rows[i].value), "%s",
              g_items[first + i].value);
+    const size_t vLen = strlen(snap.rows[i].value);
+    const uint32_t valPx =
+        vLen ? (static_cast<uint32_t>(vLen) * rowGlyph + 16u) : 0u;
+    const uint32_t rowMaxPx = (innerPx > valPx) ? (innerPx - valPx) : 0u;
+    FitFieldChars(snap.rows[i].text, sizeof(snap.rows[i].text),
+                  rowMaxPx / rowGlyph);
     snap.rows[i].disabled = g_items[first + i].disabled ? 1 : 0;
   }
 

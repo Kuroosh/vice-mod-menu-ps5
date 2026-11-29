@@ -69,6 +69,7 @@ struct OverlaySnapshot {
     char     title[kMaxTextLen];
     char     subtitle[kMaxTextLen];
     char     footer[32];
+    char     counter[12];
     char     promoFooter[kMaxTextLen];
     int32_t  count;
     int32_t  selected;
@@ -118,14 +119,19 @@ struct alignas(16) SharedState {
     volatile uint64_t gpuOverlayGpuVa;    // GPU+CPU-gemappter 2.5 MB Pixel-Puffer
     volatile uint64_t gpuLastDcbCursor;   // Letzter gesehener DCB-Cursor (+0x10)
     volatile uint64_t gpuLastDcbEndBound; // Ermittelter End-Bound im DCB-Struct (oder 0)
-    volatile uint32_t gpuDmaEnabled;      // 1 = GPU-Puffer bereit, PM4-DMA aktiv
-    volatile uint32_t gpuAllocMethod;     // 1 = DirectMemory, 2 = FlexibleMemory
+    volatile uint64_t gpuLastTargetFb;    // Zuletzt genutzte/gepruefte FB-Zieladresse
+    volatile uint32_t gpuDmaEnabled;      // 1 = DirectMemory-GPU-Puffer bereit, PM4-DMA aktiv
+    volatile uint32_t gpuAllocMethod;     // 1 = DirectMemory, 2 = FlexMem, 3 = Safe-CPU-Fallback
     volatile int32_t  gpuAllocError;      // Fehlercode falls Allokation scheiterte
     volatile uint32_t snapshotSeq;        // Wird bei jedem UI-Update inkrementiert
     volatile uint32_t gpuRenderedSeq;     // Zuletzt in gpuOverlayGpuVa gerenderte Seq
     volatile uint32_t gpuDmaFrames;       // Erfolgreich in DCB geschriebene GPU-Frames
     volatile uint32_t gpuDmaDropped;      // Uebersprungene Frames (Lock / Bounds)
-    volatile uint32_t gpuLastDropReason;  // 1=kein Puffer, 2=ungueltiger DCB/Cursor, 3=kein Headroom, 4=kein Target
+    volatile uint32_t gpuLastDropReason;  // 1=kein DM-Puffer, 2=ungueltiger DCB/Cursor, 3=kein Headroom, 4=kein FB-Target, 5=ungueltige Src-VA, 6=ungueltige Dst-VA, 7=ungueltiger DCB-Ptr
+    volatile uint32_t gpuTilesW;          // Aktive Overlay-Kachelbreite (8, 5, 4)
+    volatile uint32_t gpuTilesH;          // Aktive Overlay-Kachelhoehe (5, 3, 2, 1)
+    volatile uint32_t gpuMaxRows;         // Sichtbare Zeilen fuer aktives Layout (8, 6, 5)
+    volatile uint32_t gpuRenderTier;      // 0=1024x640, 1=640x384, 2=512x256, 3=512x128
 
     RpcBlock        rpc;
     OverlaySnapshot overlay;

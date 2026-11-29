@@ -40,6 +40,7 @@ int main() {
     Injector::Notify("Vice Mod Menu Free active! L3 + R3 | discord.gg/qREf3Kepmb");
 
     bool loggedFirstOpen = false;
+    int postOpenDiagTicks = -1;
     uint64_t loopIter = 0;
     while (Injector::IsTargetAlive()) {
         CaveIpc::SharedState shared{};
@@ -47,8 +48,14 @@ int main() {
             MenuUI::Tick(shared.padButtons);
             if (!loggedFirstOpen && MenuUI::IsOpen()) {
                 loggedFirstOpen = true;
+                postOpenDiagTicks = 5;
                 Injector::SyncVideoBuffers();
                 Injector::LogVideoDiagnostics("first_open");
+            } else if (postOpenDiagTicks > 0) {
+                --postOpenDiagTicks;
+                if (postOpenDiagTicks == 0) {
+                    Injector::LogVideoDiagnostics("post_open");
+                }
             }
         }
 

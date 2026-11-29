@@ -26,8 +26,10 @@ namespace {
 
 constexpr uint64_t kPageSize = 0x4000ULL;
 constexpr uint64_t kSharedAllocSize = 0x2000ULL;
-static_assert(sizeof(CaveIpc::SharedState) <= kSharedAllocSize,
-              "SharedState exceeds 8 KB");
+constexpr uint64_t kSharedScratchTailBytes = 128ULL;
+static_assert(sizeof(CaveIpc::SharedState) + kSharedScratchTailBytes <=
+                  kSharedAllocSize,
+              "SharedState + scratch exceeds 8 KB");
 static_assert(kCaveStubSize <= Offsets::CaveMaxBytes,
               "Cave stub exceeds reserved cave region");
 
@@ -418,20 +420,125 @@ bool EnsureProtection(pid_t pid, uint64_t addr, size_t len, int prot) {
   return rc == 0;
 }
 
-bool IsBufferWritable(pid_t pid, uint64_t bufAddr) {
-  if (!bufAddr) {
+bool HasRwGpuProt(pid_t pid, uint64_t bufAddr, uint64_t len, int *outProt = nullptr) {
+  if (!bufAddr || bufAddr < 0x100000000ULL || bufAddr >= 0x1000000000000ULL) {
+    if (outProt) *outProt = -1;
     return false;
   }
   // kernel_get_vmem_protection traverses vm_map entries unlocked; retry once on
   // transient miss.
   for (int retry = 0; retry < 2; ++retry) {
-    int prot = kernel_get_vmem_protection(pid, static_cast<intptr_t>(bufAddr),
-                                          Offsets::DisplayBufferSize);
+    int prot = kernel_get_vmem_protection(pid, static_cast<intptr_t>(bufAddr), len);
     if (prot >= 0) {
-      return (prot & PROT_WRITE) != 0;
+      if (outProt) *outProt = prot;
+      return (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) &&
+             (prot & PROT_EXEC) == 0;
+    }
+  }
+  if (outProt) *outProt = -1;
+  return false;
+}
+
+bool HasShaderSignature(pid_t pid, uint64_t bufAddr, uint64_t bufBytes,
+                        uint64_t *outMatchOff = nullptr,
+                        uint32_t *outMatchWord = nullptr) {
+  static constexpr uint64_t kProbeOffsets[] = {
+      0x00000000ULL, 0x00010000ULL, 0x00100000ULL, 0x00300000ULL,
+      0x004E0000ULL, 0x00520000ULL, 0x00550000ULL, 0x00700000ULL,
+      0x00730000ULL, 0x008E0000ULL, 0x008FC000ULL, 0x00910000ULL,
+      0x00940000ULL, 0x00AD0000ULL, 0x00CB0000ULL, 0x01000000ULL,
+      0x01800000ULL,
+  };
+  static uint32_t s_win[2048]; // 8 KB window
+  constexpr size_t kWinBytes = sizeof(s_win);
+
+  uint32_t hits = 0;
+  uint64_t firstOff = 0;
+  uint32_t firstWord = 0;
+  for (uint64_t off : kProbeOffsets) {
+    if (off + kWinBytes > bufBytes) {
+      continue;
+    }
+    if (!RawReadMem(pid, bufAddr + off, s_win, kWinBytes)) {
+      continue;
+    }
+    uint32_t waitHits = 0;
+    for (size_t i = 0; i < sizeof(s_win) / sizeof(s_win[0]); ++i) {
+      const uint32_t w = s_win[i];
+      // AMD RDNA2/GCN SOPP Shader-Marker: S_ENDPGM, S_ENDPGM_SAVED, S_CODE_END.
+      if (w == 0xBF810000u || w == 0xBFB00000u || w == 0xBF9F0000u) {
+        if (hits == 0) {
+          firstOff = off + static_cast<uint64_t>(i) * 4ULL;
+          firstWord = w;
+        }
+        if (++hits >= 2) {
+          if (outMatchOff) *outMatchOff = firstOff;
+          if (outMatchWord) *outMatchWord = firstWord;
+          return true;
+        }
+      } else if ((w & 0xFFFF0000u) == 0xBF8C0000u || w == 0xBF8A0000u) {
+        // S_WAITCNT / S_BARRIER Cluster in aktiven Shader-Binaercodes.
+        if (++waitHits >= 12) {
+          if (outMatchOff) *outMatchOff = off + static_cast<uint64_t>(i) * 4ULL;
+          if (outMatchWord) *outMatchWord = w;
+          return true;
+        }
+      }
     }
   }
   return false;
+}
+
+bool HasPointerOrPm4Signature(pid_t pid, uint64_t bufAddr, uint64_t bufBytes,
+                              uint32_t *outPtrHits = nullptr,
+                              uint32_t *outPm4Hits = nullptr) {
+  static constexpr uint64_t kProbeOffsets[] = {
+      0x00000000ULL, 0x00010000ULL, 0x00100000ULL,
+      0x00550000ULL, 0x00730000ULL, 0x00910000ULL,
+  };
+  static uint32_t s_win[1024]; // 4 KB window
+  constexpr size_t kWinBytes = sizeof(s_win);
+
+  uint32_t ptrHits = 0;
+  uint32_t pm4Hits = 0;
+  for (uint64_t off : kProbeOffsets) {
+    if (off + kWinBytes > bufBytes) {
+      continue;
+    }
+    if (!RawReadMem(pid, bufAddr + off, s_win, kWinBytes)) {
+      continue;
+    }
+    for (size_t i = 0; i < 1024; ++i) {
+      const uint32_t w = s_win[i];
+      if ((w & 0xFFC00000u) == 0xC0000000u && (w & 0x0000FF00u) != 0u) {
+        ++pm4Hits;
+      }
+      if ((i & 1u) == 0u) {
+        const uint64_t q =
+            static_cast<uint64_t>(w) |
+            (static_cast<uint64_t>(s_win[i + 1u]) << 32);
+        if ((q & 0xFFFULL) == 0ULL && q >= 0x200000000ULL &&
+            q < 0x4000000000ULL) {
+          ++ptrHits;
+        }
+      }
+    }
+  }
+  if (outPtrHits) *outPtrHits = ptrHits;
+  if (outPm4Hits) *outPm4Hits = pm4Hits;
+  return (ptrHits >= 12u) || (pm4Hits >= 24u && ptrHits >= 4u);
+}
+
+bool IsBufferWritable(pid_t pid, uint64_t bufAddr) {
+  int prot = -1;
+  if (!HasRwGpuProt(pid, bufAddr, Offsets::DisplayBufferSize, &prot)) {
+    return false;
+  }
+  if ((prot & PROT_EXEC) != 0) {
+    return false;
+  }
+  return !HasShaderSignature(pid, bufAddr, Offsets::DisplayBufferSize) &&
+         !HasPointerOrPm4Signature(pid, bufAddr, Offsets::DisplayBufferSize);
 }
 
 bool PatchGotSlot(pid_t pid, const char *name, uint64_t slotAddr,
@@ -695,33 +802,61 @@ bool AttachAndInstall() {
       static_cast<unsigned long long>(sharedAddr), alreadyInstalled ? 1 : 0);
 
   CaveIpc::SharedState sharedInit{};
+  sharedInit.gpuTilesW = 8;
+  sharedInit.gpuTilesH = 5;
+  sharedInit.gpuMaxRows = CaveIpc::kMaxRows;
+  sharedInit.gpuRenderTier = 0;
+
   if (alreadyInstalled) {
     CaveIpc::SharedState prevShared{};
     if (RawReadMem(pid, sharedAddr, &prevShared, sizeof(prevShared))) {
       memcpy(sharedInit.registeredBuffers, prevShared.registeredBuffers,
              sizeof(sharedInit.registeredBuffers));
-      if (prevShared.gpuOverlayGpuVa != 0 &&
-          IsBufferWritable(pid, prevShared.gpuOverlayGpuVa)) {
-        sharedInit.gpuPhysAddr = prevShared.gpuPhysAddr;
-        sharedInit.gpuOverlayGpuVa = prevShared.gpuOverlayGpuVa;
-        sharedInit.gpuDmaEnabled = 1;
-        sharedInit.gpuAllocMethod = prevShared.gpuAllocMethod;
+      if (prevShared.gpuAllocMethod == 1 && prevShared.gpuOverlayGpuVa != 0) {
+        int prevProt = -1;
+        uint32_t pw = (prevShared.gpuTilesW >= 1u && prevShared.gpuTilesW <= 8u)
+                          ? prevShared.gpuTilesW
+                          : 8u;
+        uint32_t ph = (prevShared.gpuTilesH >= 1u && prevShared.gpuTilesH <= 5u)
+                          ? prevShared.gpuTilesH
+                          : 5u;
+        uint64_t prevBytes = static_cast<uint64_t>(pw) * ph * 0x10000ULL;
+        if (HasRwGpuProt(pid, prevShared.gpuOverlayGpuVa, prevBytes, &prevProt) &&
+            (prevProt & 0x33) == 0x33) {
+          sharedInit.gpuPhysAddr = prevShared.gpuPhysAddr;
+          sharedInit.gpuOverlayGpuVa = prevShared.gpuOverlayGpuVa;
+          sharedInit.gpuRenderTier =
+              (prevShared.gpuRenderTier <= 3u) ? prevShared.gpuRenderTier : 0u;
+          sharedInit.gpuTilesW = pw;
+          sharedInit.gpuTilesH = ph;
+          sharedInit.gpuMaxRows =
+              (prevShared.gpuMaxRows >= 1u &&
+               prevShared.gpuMaxRows <= CaveIpc::kMaxRows)
+                  ? prevShared.gpuMaxRows
+                  : CaveIpc::kMaxRows;
+          sharedInit.gpuAllocMethod = 1;
+          sharedInit.gpuDmaEnabled = 1;
+        }
       }
     }
   }
   sharedInit.primaryPadHandle = -1;
   sharedInit.videoHandle = Offsets::KnownVideoHandle;
-  sharedInit.activeBuffers[0] = sharedInit.registeredBuffers[0]
-                                    ? sharedInit.registeredBuffers[0]
-                                    : Offsets::KnownBuffer0;
-  sharedInit.activeBuffers[1] = sharedInit.registeredBuffers[1]
-                                    ? sharedInit.registeredBuffers[1]
-                                    : Offsets::KnownBuffer1;
-  sharedInit.activeWritable[0] =
-      IsBufferWritable(pid, sharedInit.activeBuffers[0]) ? 1 : 0;
-  sharedInit.activeWritable[1] =
-      IsBufferWritable(pid, sharedInit.activeBuffers[1]) ? 1 : 0;
-  sharedInit.numActiveBuffers = 2;
+  // Bei Mid-Game-Inject sind registeredBuffers anfangs 0: keine unverified
+  // FW-12.20-Puffer (z.B. FW-13.60-Shader-Heap bei 0x1055c20000) vorab aktivieren.
+  uint32_t initCount = 0;
+  for (uint32_t i = 0; i < CaveIpc::kMaxBuffers; ++i) {
+    uint64_t rb = sharedInit.registeredBuffers[i];
+    if (rb && IsBufferWritable(pid, rb)) {
+      sharedInit.activeBuffers[i] = rb;
+      sharedInit.activeWritable[i] = 1;
+      initCount = i + 1;
+    } else {
+      sharedInit.activeBuffers[i] = 0;
+      sharedInit.activeWritable[i] = 0;
+    }
+  }
+  sharedInit.numActiveBuffers = initCount;
   sharedInit.lastFlipBuffer = 0;
   sharedInit.currentFlipBuffer = 0;
   sharedInit.maxFlipIndex = 1;
@@ -1013,21 +1148,601 @@ static uint64_t TiledOffsetProbe(uint32_t x, uint32_t y) {
   return (block << 16) | o;
 }
 
+struct ScratchSlots {
+  uint64_t physOut;
+  uint64_t availStart;
+  uint64_t availSize;
+  uint64_t flexFree;
+  uint64_t flexCfg;
+  uint64_t tmpVa;
+  uint64_t tmpPhys;
+  uint64_t vqInfo; // 72 bytes (within 128-byte tail)
+};
+
+ScratchSlots GetScratchSlots() {
+  const uint64_t base =
+      g_target.sharedAddr + kSharedAllocSize - kSharedScratchTailBytes;
+  return {base + 0x00ULL, base + 0x08ULL, base + 0x10ULL, base + 0x18ULL,
+          base + 0x20ULL, base + 0x28ULL, base + 0x30ULL, base + 0x38ULL};
+}
+
+struct VirtualQueryInfo {
+  uint64_t start;
+  uint64_t end;
+  int64_t offset;
+  int32_t protection;
+  int32_t memoryType;
+  uint8_t flags;
+  char name[32];
+  uint8_t _pad[7];
+};
+
+bool ResolveLibKernel(uint32_t &outHandle) {
+  if (kernel_dynlib_handle(g_target.pid, "libkernel.sprx", &outHandle) == 0) {
+    return true;
+  }
+  return kernel_dynlib_handle(g_target.pid, "libkernel_sys.sprx", &outHandle) ==
+         0;
+}
+
+uint64_t SymInMod(uint32_t modH, const char *name) {
+  intptr_t p = kernel_dynlib_dlsym(g_target.pid, modH, name);
+  return p > 0 ? static_cast<uint64_t>(p) : 0;
+}
+
+struct BufferStats {
+  int nonZero = 0;
+  int uniqueCount = 0;
+  int hdrVotes = 0;
+  int sdrVotes = 0;
+  int alphaOk = 0;
+  int smoothTiled = 0;
+  int pairCount = 0;
+  int changedPx = 0;
+  uint32_t px0 = 0;
+  uint32_t px1 = 0;
+};
+
+static bool PixelsAreSmooth(uint32_t a, uint32_t b) {
+  auto absDiff = [](int x, int y) { return x > y ? (x - y) : (y - x); };
+  const int r8 = absDiff(static_cast<int>(a & 0xFFu),
+                         static_cast<int>(b & 0xFFu));
+  const int g8 = absDiff(static_cast<int>((a >> 8) & 0xFFu),
+                         static_cast<int>((b >> 8) & 0xFFu));
+  const int b8 = absDiff(static_cast<int>((a >> 16) & 0xFFu),
+                         static_cast<int>((b >> 16) & 0xFFu));
+  if (r8 <= 28 && g8 <= 28 && b8 <= 28) {
+    return true;
+  }
+  const int c0 = absDiff(static_cast<int>(a & 0x3FFu),
+                         static_cast<int>(b & 0x3FFu));
+  const int c1 = absDiff(static_cast<int>((a >> 10) & 0x3FFu),
+                         static_cast<int>((b >> 10) & 0x3FFu));
+  const int c2 = absDiff(static_cast<int>((a >> 20) & 0x3FFu),
+                         static_cast<int>((b >> 20) & 0x3FFu));
+  return c0 <= 96 && c1 <= 96 && c2 <= 96;
+}
+
+static void InspectBufferContent(uint64_t bufAddr, uint64_t bufSize,
+                                 bool checkMotion, BufferStats &st) {
+  st = BufferStats{};
+  uint32_t uniq[16] = {};
+  uint64_t watchOffs[12] = {};
+  uint32_t watchVals[12] = {};
+  int watchCount = 0;
+
+  auto samplePoint = [&](uint32_t x, uint32_t y, bool checkNeighbor) {
+    const uint64_t off = TiledOffsetProbe(x, y);
+    if (off + sizeof(uint32_t) > bufSize) {
+      return;
+    }
+    uint32_t px = 0;
+    if (!ReadValue(bufAddr + off, px) || px == 0) {
+      return;
+    }
+    if (st.nonZero == 0) st.px0 = px;
+    else if (st.nonZero == 1) st.px1 = px;
+    ++st.nonZero;
+
+    if (watchCount < 12) {
+      watchOffs[watchCount] = off;
+      watchVals[watchCount] = px;
+      ++watchCount;
+    }
+    bool seen = false;
+    for (int u = 0; u < st.uniqueCount; ++u) {
+      if (uniq[u] == px) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen && st.uniqueCount < 16) {
+      uniq[st.uniqueCount++] = px;
+    }
+
+    const uint32_t top2 = (px >> 30) & 3u;
+    const uint32_t top8 = (px >> 24) & 0xFFu;
+    if (top8 == 0xFFu) {
+      ++st.sdrVotes;
+      ++st.alphaOk;
+    } else if (top2 == 3u) {
+      ++st.hdrVotes;
+      ++st.alphaOk;
+    }
+
+    if (checkNeighbor) {
+      const uint64_t offN = TiledOffsetProbe(x + 1u, y);
+      uint32_t pxN = 0;
+      if (offN + sizeof(uint32_t) <= bufSize &&
+          ReadValue(bufAddr + offN, pxN) && pxN != 0) {
+        ++st.pairCount;
+        if (PixelsAreSmooth(px, pxN)) {
+          ++st.smoothTiled;
+        }
+      }
+    }
+  };
+
+  for (uint32_t i = 0; i < 8u; ++i) {
+    samplePoint(64u + i * 224u, 64u, true);
+  }
+  for (uint32_t iy = 0; iy < 6u; ++iy) {
+    for (uint32_t ix = 0; ix < 6u; ++ix) {
+      samplePoint(240u + ix * 560u, 220u + iy * 300u, ((ix + iy) & 1u) == 0u);
+    }
+  }
+
+  if (checkMotion && watchCount > 0) {
+    usleep(35000);
+    for (int wi = 0; wi < watchCount; ++wi) {
+      uint32_t px2 = 0;
+      if (ReadValue(bufAddr + watchOffs[wi], px2) && px2 != watchVals[wi]) {
+        ++st.changedPx;
+      }
+    }
+  }
+}
+
+static bool IsVerifiedDisplayBuffer(uint64_t addr, uint64_t checkBytes,
+                                    const char *tag, bool strictPixelCheck,
+                                    bool allowAllZero) {
+  if (!addr || (addr & 0xFFFFULL) != 0 || addr < 0x100000000ULL ||
+      addr >= 0x1000000000000ULL) {
+    return false;
+  }
+  int prot = -1;
+  if (!HasRwGpuProt(g_target.pid, addr, checkBytes, &prot)) {
+    return false;
+  }
+  uint64_t sOff = 0;
+  uint32_t sWord = 0;
+  if (HasShaderSignature(g_target.pid, addr, checkBytes, &sOff, &sWord)) {
+    static uint64_t s_lastRejected[16] = {};
+    static size_t s_rejCount = 0;
+    bool seen = false;
+    for (size_t i = 0; i < s_rejCount; ++i) {
+      if (s_lastRejected[i] == addr) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      if (s_rejCount < 16) s_lastRejected[s_rejCount++] = addr;
+      Log("Buffer-Check(%s): 0x%llx ABGELEHNT (Shader-Signatur bei +0x%llx "
+          "word=0x%08x prot=0x%x)",
+          tag ? tag : "?", static_cast<unsigned long long>(addr),
+          static_cast<unsigned long long>(sOff), sWord, prot);
+    }
+    return false;
+  }
+  uint32_t ptrHits = 0, pm4Hits = 0;
+  if (HasPointerOrPm4Signature(g_target.pid, addr, checkBytes, &ptrHits,
+                               &pm4Hits)) {
+    static uint64_t s_lastPtrRej[16] = {};
+    static size_t s_ptrRejCount = 0;
+    bool seen = false;
+    for (size_t i = 0; i < s_ptrRejCount; ++i) {
+      if (s_lastPtrRej[i] == addr) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) {
+      if (s_ptrRejCount < 16) s_lastPtrRej[s_ptrRejCount++] = addr;
+      Log("Buffer-Check(%s): 0x%llx ABGELEHNT (Pointer/PM4-Signatur ptrs=%u "
+          "pm4=%u prot=0x%x)",
+          tag ? tag : "?", static_cast<unsigned long long>(addr), ptrHits,
+          pm4Hits, prot);
+    }
+    return false;
+  }
+
+  BufferStats bs{};
+  InspectBufferContent(addr, checkBytes, strictPixelCheck, bs);
+  bool ok = false;
+  if (bs.nonZero == 0) {
+    ok = allowAllZero;
+  } else if (!strictPixelCheck) {
+    ok = (bs.uniqueCount >= 2);
+  } else {
+    const bool goodAlpha = (bs.alphaOk * 100 >= bs.nonZero * 50);
+    const bool goodSmooth =
+        (bs.pairCount >= 4) && (bs.smoothTiled * 100 >= bs.pairCount * 40);
+    const bool goodLive = (bs.changedPx >= 2) && (bs.smoothTiled > 0);
+    ok = (bs.nonZero >= 6) && (bs.uniqueCount >= 3) &&
+         (goodAlpha || goodSmooth || goodLive);
+  }
+
+  static uint64_t s_lastLogged[24] = {};
+  static size_t s_logCount = 0;
+  bool seen = false;
+  for (size_t i = 0; i < s_logCount; ++i) {
+    if (s_lastLogged[i] == addr) {
+      seen = true;
+      break;
+    }
+  }
+  if (!seen) {
+    if (s_logCount < 24) s_lastLogged[s_logCount++] = addr;
+    Log("Buffer-Check(%s): 0x%llx %s (prot=0x%x nz=%d uniq=%d alpha=%d "
+        "smooth=%d/%d chg=%d px=[%08x,%08x])",
+        tag ? tag : "?", static_cast<unsigned long long>(addr),
+        ok ? "VERIFIZIERT" : "ABGELEHNT (kein Display-Bild)", prot,
+        bs.nonZero, bs.uniqueCount, bs.alphaOk, bs.smoothTiled, bs.pairCount,
+        bs.changedPx, bs.px0, bs.px1);
+  }
+  return ok;
+}
+
+struct VmGpuCandidate {
+  uint64_t start;
+  uint64_t end;
+  int32_t prot;
+  int32_t mtype;
+};
+
+static bool DiscoverDisplayBuffers(uint64_t outBufs[CaveIpc::kMaxBuffers],
+                                   uint32_t &outCount) {
+  outCount = 0;
+  for (uint32_t i = 0; i < CaveIpc::kMaxBuffers; ++i) {
+    outBufs[i] = 0;
+  }
+  if (!IsReady() || !g_target.sharedAddr) {
+    return false;
+  }
+  uint32_t klibH = 0;
+  if (!ResolveLibKernel(klibH)) {
+    return false;
+  }
+  const uint64_t fnVq = SymInMod(klibH, "sceKernelVirtualQuery");
+  if (!fnVq) {
+    return false;
+  }
+
+  const ScratchSlots sc = GetScratchSlots();
+  static bool s_loggedScan = false;
+
+  VmGpuCandidate cands[32] = {};
+  size_t numCands = 0;
+  size_t vqTotal = 0;
+  int32_t firstRc = 0;
+  uint64_t scanAddr = 0x1000000000ULL;
+  for (int iter = 0; iter < 512 && scanAddr < 0x3000000000ULL; ++iter) {
+    VirtualQueryInfo vq{};
+    WriteMem(sc.vqInfo, &vq, sizeof(vq));
+    int32_t rc = static_cast<int32_t>(
+        Invoker::CallAbs(fnVq, scanAddr, 1ULL /*FIND_NEXT*/, sc.vqInfo,
+                         sizeof(vq)));
+    if (iter == 0) {
+      firstRc = rc;
+    }
+    if (rc < 0 || !ReadMem(sc.vqInfo, &vq, sizeof(vq))) {
+      break;
+    }
+    if (vq.end <= scanAddr) {
+      break;
+    }
+    ++vqTotal;
+    const uint64_t sz = vq.end - vq.start;
+    const bool isRwNoExec =
+        ((vq.protection & (PROT_READ | PROT_WRITE)) ==
+         (PROT_READ | PROT_WRITE)) &&
+        ((vq.protection & PROT_EXEC) == 0);
+    if (isRwNoExec && sz >= 0x7F8000ULL && numCands < 32) {
+      cands[numCands++] = {vq.start, vq.end, vq.protection, vq.memoryType};
+    }
+    if (!s_loggedScan && isRwNoExec && sz >= 0x7F8000ULL && numCands <= 24) {
+      vq.name[sizeof(vq.name) - 1] = '\0';
+      Log("VmGpuCand[%zu]: [0x%llx..0x%llx) sz=0x%llx prot=0x%x mtype=%d "
+          "name='%s'",
+          numCands - 1, static_cast<unsigned long long>(vq.start),
+          static_cast<unsigned long long>(vq.end),
+          static_cast<unsigned long long>(sz), vq.protection, vq.memoryType,
+          vq.name);
+    }
+    scanAddr = vq.end;
+  }
+
+  if (vqTotal == 0) {
+    for (uint64_t probe = 0x1000000000ULL; probe < 0x2400000000ULL;) {
+      VirtualQueryInfo vq{};
+      WriteMem(sc.vqInfo, &vq, sizeof(vq));
+      int32_t rc = static_cast<int32_t>(
+          Invoker::CallAbs(fnVq, probe, 0ULL, sc.vqInfo, sizeof(vq)));
+      if (rc == 0 && ReadMem(sc.vqInfo, &vq, sizeof(vq)) && vq.end > probe) {
+        ++vqTotal;
+        const uint64_t sz = vq.end - vq.start;
+        const bool isRwNoExec =
+            ((vq.protection & (PROT_READ | PROT_WRITE)) ==
+             (PROT_READ | PROT_WRITE)) &&
+            ((vq.protection & PROT_EXEC) == 0);
+        if (isRwNoExec && sz >= 0x7F8000ULL && numCands < 32) {
+          cands[numCands++] = {vq.start, vq.end, vq.protection, vq.memoryType};
+          if (!s_loggedScan && numCands <= 24) {
+            vq.name[sizeof(vq.name) - 1] = '\0';
+            Log("VmGpuCand[%zu]: [0x%llx..0x%llx) sz=0x%llx prot=0x%x mtype=%d "
+                "name='%s'",
+                numCands - 1, static_cast<unsigned long long>(vq.start),
+                static_cast<unsigned long long>(vq.end),
+                static_cast<unsigned long long>(sz), vq.protection,
+                vq.memoryType, vq.name);
+          }
+        }
+        probe = (vq.end + 0xFFFFFULL) & ~0xFFFFFULL;
+      } else {
+        probe += 0x1000000ULL;
+      }
+    }
+  }
+
+  if (!s_loggedScan) {
+    s_loggedScan = true;
+    Log("VideoDiscovery: VQ-Scan vqRegions=%zu gpuCands=%zu firstRc=0x%x",
+        vqTotal, numCands, static_cast<unsigned>(firstRc));
+  }
+
+  auto addUnique = [&](uint64_t b) {
+    if (outCount >= CaveIpc::kMaxBuffers || !b) {
+      return;
+    }
+    for (uint32_t i = 0; i < outCount; ++i) {
+      if (outBufs[i] == b) return;
+    }
+    outBufs[outCount++] = b;
+  };
+
+  auto inVmGpu = [&](uint64_t p, bool *outExact4k = nullptr) -> uint64_t {
+    if ((p & 0xFFFFULL) != 0 || p < 0x1000000000ULL ||
+        p >= 0x3000000000ULL) {
+      return 0;
+    }
+    for (size_t ci = 0; ci < numCands; ++ci) {
+      if (p >= cands[ci].start && p + 0x7F8000ULL <= cands[ci].end) {
+        if (outExact4k) {
+          const uint64_t rsz = cands[ci].end - cands[ci].start;
+          *outExact4k = (rsz >= Offsets::DisplayBufferSize &&
+                         (rsz % Offsets::DisplayBufferSize) == 0 &&
+                         rsz <= 4ULL * Offsets::DisplayBufferSize);
+        }
+        return cands[ci].end - p;
+      }
+    }
+    return 0;
+  };
+
+  auto probeTableWords = [&](const uint64_t *words, size_t wordCount,
+                             size_t maxStride, uint64_t scanBaseOff,
+                             const char *srcTag, bool strictSpacing) -> bool {
+    for (size_t wi = 0; wi + 1 < wordCount && outCount == 0; ++wi) {
+      bool ex0 = false;
+      const uint64_t p0 = words[wi];
+      const uint64_t rem0 = inVmGpu(p0, &ex0);
+      if (!rem0) continue;
+      const uint64_t chk0 =
+          (rem0 >= Offsets::DisplayBufferSize) ? Offsets::DisplayBufferSize
+                                               : rem0;
+      for (size_t stride = 1; stride <= maxStride; ++stride) {
+        if (wi + stride >= wordCount) break;
+        bool ex1 = false;
+        const uint64_t p1 = words[wi + stride];
+        if (p1 == p0) continue;
+        const uint64_t rem1 = inVmGpu(p1, &ex1);
+        if (!rem1) continue;
+        const uint64_t diff = (p1 > p0) ? (p1 - p0) : (p0 - p1);
+        if (strictSpacing && diff != Offsets::DisplayBufferSize &&
+            !(ex0 && ex1)) {
+          continue;
+        }
+        const uint64_t chk1 =
+            (rem1 >= Offsets::DisplayBufferSize) ? Offsets::DisplayBufferSize
+                                                 : rem1;
+        if (IsVerifiedDisplayBuffer(p0, chk0, srcTag, false, true) &&
+            IsVerifiedDisplayBuffer(p1, chk1, srcTag, false, true)) {
+          addUnique(p0);
+          addUnique(p1);
+          for (size_t extra = 2; extra <= 3 && outCount < CaveIpc::kMaxBuffers;
+               ++extra) {
+            if (wi + extra * stride >= wordCount) break;
+            const uint64_t px = words[wi + extra * stride];
+            const uint64_t remX = inVmGpu(px);
+            if (remX &&
+                IsVerifiedDisplayBuffer(
+                    px,
+                    (remX >= Offsets::DisplayBufferSize)
+                        ? Offsets::DisplayBufferSize
+                        : remX,
+                    srcTag, false, true)) {
+              addUnique(px);
+            }
+          }
+          Log("VideoDiscovery(%s): Tabelle bei +0x%llx stride=%zu "
+              "[0]=0x%llx [1]=0x%llx",
+              srcTag, static_cast<unsigned long long>(scanBaseOff + wi * 8ULL),
+              stride * 8ULL, static_cast<unsigned long long>(p0),
+              static_cast<unsigned long long>(p1));
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Pass 1A: libSceVideoOut.sprx RW-Segmente (+ 1-Hop Heap-Port-Structs).
+  uint32_t voH = 0;
+  if (kernel_dynlib_handle(g_target.pid, "libSceVideoOut.sprx", &voH) == 0) {
+    static bool s_loggedVo = false;
+    if (!s_loggedVo) {
+      s_loggedVo = true;
+      const uint64_t fnGetBufInfo =
+          SymInMod(voH, "sceVideoOutGetBufferInformation");
+      if (fnGetBufInfo) {
+        uint32_t code[8] = {};
+        ReadMem(fnGetBufInfo, code, sizeof(code));
+        Log("VideoOutSym: sceVideoOutGetBufferInformation=0x%llx code=%08x "
+            "%08x %08x %08x %08x %08x %08x %08x",
+            static_cast<unsigned long long>(fnGetBufInfo), code[0], code[1],
+            code[2], code[3], code[4], code[5], code[6], code[7]);
+      }
+    }
+    const intptr_t voBaseRaw = kernel_dynlib_mapbase_addr(g_target.pid, voH);
+    if (voBaseRaw > 0) {
+      uint64_t segAddr = static_cast<uint64_t>(voBaseRaw);
+      const uint64_t segLimit = segAddr + 0x1000000ULL;
+      uint32_t heapDerefCount = 0;
+      for (int s = 0; s < 24 && segAddr < segLimit && outCount < 2; ++s) {
+        VirtualQueryInfo vq{};
+        WriteMem(sc.vqInfo, &vq, sizeof(vq));
+        int32_t rc = static_cast<int32_t>(
+            Invoker::CallAbs(fnVq, segAddr, 0ULL, sc.vqInfo, sizeof(vq)));
+        if (rc != 0 || !ReadMem(sc.vqInfo, &vq, sizeof(vq)) ||
+            vq.end <= segAddr) {
+          break;
+        }
+        const uint64_t sz = vq.end - vq.start;
+        if ((vq.protection & (PROT_READ | PROT_WRITE)) ==
+                (PROT_READ | PROT_WRITE) &&
+            (vq.protection & PROT_EXEC) == 0 && sz >= 64 &&
+            sz <= 0x200000ULL) {
+          const size_t wordCount = static_cast<size_t>(sz / sizeof(uint64_t));
+          uint64_t *words =
+              static_cast<uint64_t *>(malloc(wordCount * sizeof(uint64_t)));
+          if (words && ReadMem(vq.start, words, wordCount * sizeof(uint64_t))) {
+            const uint64_t relOff =
+                vq.start - static_cast<uint64_t>(voBaseRaw);
+            if (!probeTableWords(words, wordCount, 32, relOff, "vo_tbl", false)) {
+              uint64_t heapBuf[64] = {};
+              for (size_t wi = 0;
+                   wi < wordCount && heapDerefCount < 96 && outCount == 0;
+                   ++wi) {
+                const uint64_t hp = words[wi];
+                if (hp < 0x200000000ULL || hp >= 0x3000000000ULL ||
+                    (hp & 0xFULL) != 0ULL) {
+                  continue;
+                }
+                ++heapDerefCount;
+                if (HasRwGpuProt(g_target.pid, hp, sizeof(heapBuf)) &&
+                    ReadMem(hp, heapBuf, sizeof(heapBuf))) {
+                  if (probeTableWords(heapBuf, 64, 16, hp, "vo_heap", false)) {
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          free(words);
+        }
+        segAddr = vq.end;
+      }
+    }
+  }
+
+  // Pass 1B: eboot.bin RW-Segmente (.data/.bss) nach Swapchain-Puffer-Paaren
+  // durchsuchen.
+  if (outCount < 2 && g_target.ebootBase) {
+    uint64_t ebAddr = g_target.ebootBase;
+    const uint64_t ebLimit = ebAddr + Offsets::ImageSize;
+    static uint64_t s_ebChunk[8192 + 64]; // 64 KB + 512 B Overlap
+    for (int s = 0; s < 64 && ebAddr < ebLimit && outCount < 2; ++s) {
+      VirtualQueryInfo vq{};
+      WriteMem(sc.vqInfo, &vq, sizeof(vq));
+      int32_t rc = static_cast<int32_t>(
+          Invoker::CallAbs(fnVq, ebAddr, 0ULL, sc.vqInfo, sizeof(vq)));
+      if (rc != 0 || !ReadMem(sc.vqInfo, &vq, sizeof(vq)) ||
+          vq.end <= ebAddr) {
+        break;
+      }
+      const uint64_t sz = vq.end - vq.start;
+      if ((vq.protection & (PROT_READ | PROT_WRITE)) ==
+              (PROT_READ | PROT_WRITE) &&
+          (vq.protection & PROT_EXEC) == 0 && sz >= 256 &&
+          sz <= 0x800000ULL) {
+        for (uint64_t off = 0; off < sz && outCount < 2; off += 0x10000ULL) {
+          uint64_t rdBytes = sz - off;
+          if (rdBytes > sizeof(s_ebChunk)) rdBytes = sizeof(s_ebChunk);
+          if (rdBytes < 64) break;
+          if (ReadMem(vq.start + off, s_ebChunk, rdBytes)) {
+            if (probeTableWords(s_ebChunk, rdBytes / sizeof(uint64_t), 16,
+                                (vq.start + off) - g_target.ebootBase,
+                                "eboot_tbl", true)) {
+              break;
+            }
+          }
+        }
+      }
+      ebAddr = vq.end;
+    }
+  }
+
+  // Pass 2: Direkte Suche in passenden GPU-VM-Bereichen (bevorzugt GPU_RW +
+  // exakte 4K-Vielfache ohne Shader-Signatur und ohne Alpha=0xFF-Zwang).
+  if (outCount < 2) {
+    for (int pass = 0; pass < 2 && outCount < 2; ++pass) {
+      for (size_t ci = 0; ci < numCands && outCount < CaveIpc::kMaxBuffers;
+           ++ci) {
+        const uint64_t sz = cands[ci].end - cands[ci].start;
+        const bool exact4kMult =
+            ((cands[ci].prot & 0x30) == 0x30) &&
+            (sz >= Offsets::DisplayBufferSize &&
+             (sz % Offsets::DisplayBufferSize) == 0 &&
+             sz <= 4ULL * Offsets::DisplayBufferSize);
+        if (pass == 0 && !exact4kMult) continue;
+        if (pass == 1 && exact4kMult) continue;
+        const uint64_t step = (sz >= Offsets::DisplayBufferSize)
+                                  ? Offsets::DisplayBufferSize
+                                  : sz;
+        for (uint64_t off = 0;
+             off + step <= sz && off < 4ULL * Offsets::DisplayBufferSize &&
+             outCount < CaveIpc::kMaxBuffers;
+             off += step) {
+          const uint64_t addr = cands[ci].start + off;
+          if (IsVerifiedDisplayBuffer(addr, step, "vm_scan", true, false)) {
+            addUnique(addr);
+          }
+        }
+      }
+    }
+  }
+
+  return outCount > 0;
+}
+
 static bool InitGpuOverlayBuffer(CaveIpc::SharedState &st) {
-  if (st.gpuOverlayGpuVa != 0 && st.gpuDmaEnabled != 0) {
+  if (st.gpuOverlayGpuVa != 0 && st.gpuDmaEnabled == 1u &&
+      st.gpuAllocMethod == 1u) {
     return true;
   }
   if (st.padHookCalls == 0 || !IsReady() || !g_target.sharedAddr) {
     return false;
   }
 
-  constexpr uint64_t kGpuBufBytes = 0x280000ULL; // 5 * 512 KB = 2.5 MB
-  constexpr uint64_t kGpuBufAlign = 0x10000ULL;  // 64 KB (Kachel-Ausrichtung)
-  constexpr uint32_t kProtCpuGpuRw = 0x33u;      // CPU_RW (0x03) | GPU_RW (0x30)
+  constexpr uint64_t kGpuBufAlign = 0x10000ULL;     // 64 KB (Kachel-Ausrichtung)
+  constexpr uint64_t kPageAlign = 0x4000ULL;        // 16 KB PS5 Kernel-Seite
+  constexpr uint64_t kPhysSearchMax = 0x7FFFFFFFFFFFFFFFULL;
+  constexpr uint32_t kProtCpuGpuRw = 0x33u;         // CPU_RW (0x03) | GPU_RW (0x30)
+  constexpr uint32_t kMapFixed = 0x10u;             // ORBIS_MAP_FIXED
 
   uint32_t klibH = 0;
-  if (kernel_dynlib_handle(g_target.pid, "libkernel.sprx", &klibH) != 0 &&
-      kernel_dynlib_handle(g_target.pid, "libkernel_sys.sprx", &klibH) != 0) {
+  if (!ResolveLibKernel(klibH)) {
     Log("GPU-Puffer: libkernel Handle nicht gefunden");
     WriteValue<int32_t>(g_target.sharedAddr +
                             offsetof(CaveIpc::SharedState, gpuAllocError),
@@ -1035,101 +1750,460 @@ static bool InitGpuOverlayBuffer(CaveIpc::SharedState &st) {
     return false;
   }
 
-  auto sym = [&](const char *name) -> uint64_t {
-    intptr_t p = kernel_dynlib_dlsym(g_target.pid, klibH, name);
-    return p > 0 ? static_cast<uint64_t>(p) : 0;
-  };
+  const uint64_t fnGetDmemSize = SymInMod(klibH, "sceKernelGetDirectMemorySize");
+  const uint64_t fnAvailDmem =
+      SymInMod(klibH, "sceKernelAvailableDirectMemorySize");
+  const uint64_t fnAllocDmem = SymInMod(klibH, "sceKernelAllocateDirectMemory");
+  const uint64_t fnAllocMainDmem =
+      SymInMod(klibH, "sceKernelAllocateMainDirectMemory");
+  const uint64_t fnReleaseDmem =
+      SymInMod(klibH, "sceKernelReleaseDirectMemory");
+  const uint64_t fnMapDmem = SymInMod(klibH, "sceKernelMapDirectMemory");
+  const uint64_t fnReserveRange =
+      SymInMod(klibH, "sceKernelReserveVirtualRange");
+  const uint64_t fnMunmap = SymInMod(klibH, "sceKernelMunmap");
+  const uint64_t fnAvailFlex =
+      SymInMod(klibH, "sceKernelAvailableFlexibleMemorySize");
+  const uint64_t fnCfgFlex =
+      SymInMod(klibH, "sceKernelConfiguredFlexibleMemorySize");
 
-  uint64_t fnGetDmemSize = sym("sceKernelGetDirectMemorySize");
-  uint64_t fnAllocDmem = sym("sceKernelAllocateDirectMemory");
-  uint64_t fnMapDmem = sym("sceKernelMapDirectMemory");
-  uint64_t fnMapFlex = sym("sceKernelMapFlexibleMemory");
-
-  uint64_t vaOut = 0;
-  uint64_t physOut = 0;
-  uint32_t method = 0;
-  int32_t lastErr = 0;
-
+  const ScratchSlots sc = GetScratchSlots();
   const uint64_t physPtrSlot =
       g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuPhysAddr);
   const uint64_t vaPtrSlot =
       g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuOverlayGpuVa);
 
-  if (fnGetDmemSize && fnAllocDmem && fnMapDmem) {
-    uint64_t dmemSize = Invoker::CallAbs(fnGetDmemSize);
-    if (dmemSize >= kGpuBufBytes) {
-      int32_t rcAlloc = static_cast<int32_t>(Invoker::CallAbs(
-          fnAllocDmem, 0, dmemSize, kGpuBufBytes, kGpuBufAlign,
-          0 /* SCE_KERNEL_WB_ONION */, physPtrSlot));
-      if (rcAlloc == 0 && ReadValue(physPtrSlot, physOut)) {
-        int32_t rcMap = static_cast<int32_t>(
-            Invoker::CallAbs(fnMapDmem, vaPtrSlot, kGpuBufBytes, kProtCpuGpuRw,
-                             0, physOut, kGpuBufAlign));
-        if (rcMap == 0 && ReadValue(vaPtrSlot, vaOut) && vaOut != 0) {
-          method = 1;
-        } else {
-          lastErr = rcMap ? rcMap : -2;
-          Log("GPU-Puffer: sceKernelMapDirectMemory rc=0x%x",
-              static_cast<unsigned>(lastErr));
+  uint64_t dmemSize = fnGetDmemSize ? Invoker::CallAbs(fnGetDmemSize) : 0;
+
+  uint64_t availDmemStart = 0, availDmemSize = 0;
+  int32_t rcAvailDmem = -1;
+  if (fnAvailDmem && dmemSize > 0) {
+    WriteValue<uint64_t>(sc.availStart, 0);
+    WriteValue<uint64_t>(sc.availSize, 0);
+    rcAvailDmem = static_cast<int32_t>(
+        Invoker::CallAbs(fnAvailDmem, 0, dmemSize, kGpuBufAlign, sc.availStart,
+                         sc.availSize));
+    ReadValue(sc.availStart, availDmemStart);
+    ReadValue(sc.availSize, availDmemSize);
+  }
+
+  uint64_t availMaxStart = 0, availMaxSize = 0;
+  int32_t rcAvailMax = -1;
+  if (fnAvailDmem) {
+    WriteValue<uint64_t>(sc.availStart, 0);
+    WriteValue<uint64_t>(sc.availSize, 0);
+    rcAvailMax = static_cast<int32_t>(
+        Invoker::CallAbs(fnAvailDmem, 0, kPhysSearchMax, kPageAlign,
+                         sc.availStart, sc.availSize));
+    ReadValue(sc.availStart, availMaxStart);
+    ReadValue(sc.availSize, availMaxSize);
+  }
+
+  uint64_t flexFree = 0, flexCfg = 0;
+  if (fnAvailFlex) {
+    WriteValue<uint64_t>(sc.flexFree, 0);
+    if (Invoker::CallAbs(fnAvailFlex, sc.flexFree) == 0) {
+      ReadValue(sc.flexFree, flexFree);
+    }
+  }
+  if (fnCfgFlex) {
+    WriteValue<uint64_t>(sc.flexCfg, 0);
+    if (Invoker::CallAbs(fnCfgFlex, sc.flexCfg) == 0) {
+      ReadValue(sc.flexCfg, flexCfg);
+    }
+  }
+
+  Log("GPU-MemProbe: dmemTotal=0x%llx avail(dmem/64K)=rc=0x%x(phys=0x%llx,sz=0x%llx) "
+      "avail(max/16K)=rc=0x%x(phys=0x%llx,sz=0x%llx) flexFree=0x%llx/0x%llx",
+      static_cast<unsigned long long>(dmemSize),
+      static_cast<unsigned>(rcAvailDmem),
+      static_cast<unsigned long long>(availDmemStart),
+      static_cast<unsigned long long>(availDmemSize),
+      static_cast<unsigned>(rcAvailMax),
+      static_cast<unsigned long long>(availMaxStart),
+      static_cast<unsigned long long>(availMaxSize),
+      static_cast<unsigned long long>(flexFree),
+      static_cast<unsigned long long>(flexCfg));
+
+  struct RenderTierSpec {
+    uint32_t tier;
+    uint32_t tilesW;
+    uint32_t tilesH;
+    uint32_t maxRows;
+    uint64_t bytes;
+    const char *name;
+  };
+  static const RenderTierSpec kTiers[] = {
+      {0, 8, 5, 8, 0x280000ULL, "1024x640 (2.5MB)"},
+      {1, 5, 3, 8, 0x0F0000ULL, "640x384 (960KB)"},
+      {2, 4, 2, 6, 0x080000ULL, "512x256 (512KB)"},
+      {3, 4, 1, 5, 0x040000ULL, "512x128 (256KB)"},
+  };
+
+  uint64_t vaOut = 0;
+  uint64_t physOut = 0;
+  uint32_t method = 0;
+  int32_t lastErr = 0;
+  int32_t winType = -1;
+  const char *winTag = "";
+  RenderTierSpec winTier = kTiers[0];
+
+  auto verifyAndAccept = [&](uint64_t candidateVa, uint64_t checkBytes,
+                             int32_t &outProt) -> bool {
+    outProt = -1;
+    if (!HasRwGpuProt(g_target.pid, candidateVa, checkBytes, &outProt)) {
+      return false;
+    }
+    return (outProt & 0x33) == 0x33;
+  };
+
+  auto trySingleDirect = [&](const char *tag, bool useMainApi,
+                             uint64_t searchEnd, uint64_t allocBytes,
+                             uint64_t align, int32_t memType) -> bool {
+    if ((useMainApi && !fnAllocMainDmem) || (!useMainApi && !fnAllocDmem) ||
+        !fnMapDmem) {
+      return false;
+    }
+    WriteValue<uint64_t>(physPtrSlot, 0);
+    WriteValue<uint64_t>(vaPtrSlot, 0);
+
+    int32_t rcAlloc = 0;
+    if (useMainApi) {
+      rcAlloc = static_cast<int32_t>(
+          Invoker::CallAbs(fnAllocMainDmem, allocBytes, align,
+                           static_cast<uint64_t>(memType), physPtrSlot));
+    } else {
+      rcAlloc = static_cast<int32_t>(
+          Invoker::CallAbs(fnAllocDmem, 0, searchEnd, allocBytes, align,
+                           static_cast<uint64_t>(memType), physPtrSlot));
+    }
+
+    uint64_t pOut = 0;
+    if (rcAlloc != 0 || !ReadValue(physPtrSlot, pOut)) {
+      lastErr = rcAlloc ? rcAlloc : -3;
+      Log("GPU-DM[%s]: len=0x%llx align=0x%llx type=%d end=0x%llx -> alloc rc=0x%x",
+          tag, static_cast<unsigned long long>(allocBytes),
+          static_cast<unsigned long long>(align), memType,
+          static_cast<unsigned long long>(useMainApi ? 0ULL : searchEnd),
+          static_cast<unsigned>(lastErr));
+      return false;
+    }
+
+    int32_t rcMap = static_cast<int32_t>(Invoker::CallAbs(
+        fnMapDmem, vaPtrSlot, allocBytes, kProtCpuGpuRw, 0, pOut, align));
+    uint64_t vOut = 0;
+    if (rcMap != 0 || !ReadValue(vaPtrSlot, vOut) || vOut == 0) {
+      lastErr = rcMap ? rcMap : -2;
+      Log("GPU-DM[%s]: phys=0x%llx -> map rc=0x%x", tag,
+          static_cast<unsigned long long>(pOut), static_cast<unsigned>(lastErr));
+      if (fnReleaseDmem) {
+        Invoker::CallAbs(fnReleaseDmem, pOut, allocBytes);
+      }
+      WriteValue<uint64_t>(physPtrSlot, 0);
+      WriteValue<uint64_t>(vaPtrSlot, 0);
+      return false;
+    }
+
+    int prot = -1;
+    if (!verifyAndAccept(vOut, allocBytes, prot)) {
+      lastErr = -6;
+      Log("GPU-DM[%s]: va=0x%llx ungueltige prot=0x%x (erwartet 0x33)", tag,
+          static_cast<unsigned long long>(vOut), prot);
+      if (fnMunmap) {
+        Invoker::CallAbs(fnMunmap, vOut, allocBytes);
+      }
+      if (fnReleaseDmem) {
+        Invoker::CallAbs(fnReleaseDmem, pOut, allocBytes);
+      }
+      WriteValue<uint64_t>(physPtrSlot, 0);
+      WriteValue<uint64_t>(vaPtrSlot, 0);
+      return false;
+    }
+
+    vaOut = vOut;
+    physOut = pOut;
+    winType = memType;
+    winTag = tag;
+    method = 1;
+    lastErr = 0;
+    return true;
+  };
+
+  auto tryChunkedDirect = [&](uint64_t totalBytes, int32_t &outFailedTotalMax)
+      -> bool {
+    outFailedTotalMax = 0;
+    if (!fnAllocDmem || !fnMapDmem || !fnReserveRange || !fnReleaseDmem ||
+        !fnMunmap || availMaxSize < 0x10000ULL) {
+      return false;
+    }
+    constexpr uint64_t kChunkSizes[] = {0x80000ULL, 0x40000ULL, 0x10000ULL};
+    constexpr int32_t kMemTypes[] = {3, 12, 0};
+
+    for (uint64_t chunkSz : kChunkSizes) {
+      if (chunkSz > availMaxSize || chunkSz > totalBytes) {
+        continue;
+      }
+      const uint32_t numChunks = static_cast<uint32_t>(totalBytes / chunkSz);
+      if (numChunks <= 1u || numChunks > 40u ||
+          static_cast<uint64_t>(numChunks) * chunkSz != totalBytes) {
+        continue;
+      }
+      for (int32_t mtype : kMemTypes) {
+        WriteValue<uint64_t>(sc.tmpVa, 0);
+        int32_t rcRes = static_cast<int32_t>(Invoker::CallAbs(
+            fnReserveRange, sc.tmpVa, totalBytes, 0, kGpuBufAlign));
+        uint64_t baseVa = 0;
+        if (rcRes != 0 || !ReadValue(sc.tmpVa, baseVa) || baseVa == 0) {
+          Log("GPU-DM[chunk_0x%llx_t%d]: ReserveVirtualRange rc=0x%x",
+              static_cast<unsigned long long>(chunkSz), mtype,
+              static_cast<unsigned>(rcRes));
+          break;
         }
-      } else {
-        lastErr = rcAlloc ? rcAlloc : -3;
-        Log("GPU-Puffer: sceKernelAllocateDirectMemory rc=0x%x (dmem=0x%llx)",
-            static_cast<unsigned>(lastErr),
-            static_cast<unsigned long long>(dmemSize));
+
+        uint64_t physChunks[40] = {};
+        uint32_t allocDone = 0;
+        bool failed = false;
+        int32_t failRc = 0;
+        for (uint32_t ci = 0; ci < numChunks; ++ci) {
+          WriteValue<uint64_t>(sc.tmpPhys, 0);
+          int32_t rcA = static_cast<int32_t>(Invoker::CallAbs(
+              fnAllocDmem, 0, kPhysSearchMax, chunkSz, kPageAlign,
+              static_cast<uint64_t>(mtype), sc.tmpPhys));
+          uint64_t cPhys = 0;
+          if (rcA != 0 || !ReadValue(sc.tmpPhys, cPhys)) {
+            failRc = rcA ? rcA : -3;
+            failed = true;
+            break;
+          }
+          physChunks[allocDone++] = cPhys;
+
+          uint64_t targetVa = baseVa + static_cast<uint64_t>(ci) * chunkSz;
+          WriteValue<uint64_t>(sc.tmpVa, targetVa);
+          int32_t rcM = static_cast<int32_t>(
+              Invoker::CallAbs(fnMapDmem, sc.tmpVa, chunkSz, kProtCpuGpuRw,
+                               kMapFixed, cPhys, kPageAlign));
+          uint64_t gotVa = 0;
+          if (rcM != 0 || !ReadValue(sc.tmpVa, gotVa) || gotVa != targetVa) {
+            failRc = rcM ? rcM : -2;
+            failed = true;
+            break;
+          }
+        }
+
+        int prot = -1;
+        if (!failed && verifyAndAccept(baseVa, totalBytes, prot)) {
+          vaOut = baseVa;
+          physOut = physChunks[0];
+          winType = mtype;
+          winTag = "chunked_stitched";
+          method = 1;
+          lastErr = 0;
+          Log("GPU-DM[chunked] OK: chunks=%ux0x%llx type=%d va=0x%llx "
+              "phys0=0x%llx prot=0x%x",
+              numChunks, static_cast<unsigned long long>(chunkSz), mtype,
+              static_cast<unsigned long long>(vaOut),
+              static_cast<unsigned long long>(physOut), prot);
+          return true;
+        }
+
+        lastErr = failRc ? failRc : -6;
+        Log("GPU-DM[chunk_0x%llx_t%d]: Abbruch bei Chunk %u/%u (total=0x%llx) rc=0x%x",
+            static_cast<unsigned long long>(chunkSz), mtype, allocDone,
+            numChunks, static_cast<unsigned long long>(totalBytes),
+            static_cast<unsigned>(lastErr));
+        Invoker::CallAbs(fnMunmap, baseVa, totalBytes);
+        for (uint32_t ci = 0; ci < allocDone; ++ci) {
+          Invoker::CallAbs(fnReleaseDmem, physChunks[ci], chunkSz);
+        }
+        if (chunkSz == 0x10000ULL && failRc == static_cast<int32_t>(0x80020023u)) {
+          outFailedTotalMax = static_cast<int32_t>(allocDone * chunkSz);
+          return false;
+        }
       }
     }
-  }
+    return false;
+  };
 
-  if (method == 0 && fnMapFlex) {
-    uint64_t zero = 0;
-    WriteValue(vaPtrSlot, zero);
-    int32_t rcFlex = static_cast<int32_t>(
-        Invoker::CallAbs(fnMapFlex, vaPtrSlot, kGpuBufBytes, kProtCpuGpuRw, 0));
-    if (rcFlex == 0 && ReadValue(vaPtrSlot, vaOut) && vaOut != 0) {
-      method = 2;
-      lastErr = 0;
-    } else {
-      lastErr = rcFlex ? rcFlex : -4;
-      Log("GPU-Puffer: sceKernelMapFlexibleMemory rc=0x%x",
-          static_cast<unsigned>(lastErr));
+  uint64_t knownMaxFreeDmem = kPhysSearchMax;
+  for (const auto &t : kTiers) {
+    if (t.bytes > knownMaxFreeDmem) {
+      Log("GPU-DM: ueberspringe Tier %u (%s) wegen bekanntem Free-Limit 0x%llx",
+          t.tier, t.name, static_cast<unsigned long long>(knownMaxFreeDmem));
+      continue;
+    }
+
+    const bool canFitContig =
+        (rcAvailMax != 0) || (availMaxSize >= t.bytes);
+    if (canFitContig) {
+      struct DmParam {
+        const char *tag;
+        bool useMain;
+        uint64_t searchEnd;
+        uint64_t len;
+        uint64_t align;
+        int32_t memType;
+      };
+      const DmParam params[] = {
+          {"garlic_dmem_64k", false, dmemSize, t.bytes, kGpuBufAlign, 3},
+          {"garlic_max_64k", false, kPhysSearchMax, t.bytes, kGpuBufAlign, 3},
+          {"garlic_max_16k", false, kPhysSearchMax, t.bytes, kPageAlign, 3},
+          {"main_garlic_64k", true, 0ULL, t.bytes, kGpuBufAlign, 3},
+          {"type12_max_16k", false, kPhysSearchMax, t.bytes, kPageAlign, 12},
+          {"onion_max_16k", false, kPhysSearchMax, t.bytes, kPageAlign, 0},
+          {"main_type12_16k", true, 0ULL, t.bytes, kPageAlign, 12},
+          {"main_onion_16k", true, 0ULL, t.bytes, kPageAlign, 0},
+      };
+      for (const auto &p : params) {
+        if (!p.useMain && p.searchEnd < p.len) {
+          continue;
+        }
+        if (trySingleDirect(p.tag, p.useMain, p.searchEnd, p.len, p.align,
+                            p.memType)) {
+          winTier = t;
+          break;
+        }
+      }
+      if (method == 1) {
+        break;
+      }
+      // Falls Tier 1 (0xF0000 = 960 KB) nicht als krumme Groesse allokiert
+      // werden konnte, teste 1.0 MB Zweierpotenz (0x100000) fuer Tier 1.
+      if (t.tier == 1 && availMaxSize >= 0x100000ULL &&
+          (trySingleDirect("garlic_1m_64k", false, kPhysSearchMax, 0x100000ULL,
+                           kGpuBufAlign, 3) ||
+           trySingleDirect("type12_1m_16k", false, kPhysSearchMax, 0x100000ULL,
+                           kPageAlign, 12))) {
+        winTier = t;
+        break;
+      }
+    } else if (t.tier == 0) {
+      // Ein einzelner Log-Eintrag fuer den Vollpuffer 0x280000 bei 0x80020023
+      if (trySingleDirect("garlic_max_64k", false, kPhysSearchMax, t.bytes,
+                          kGpuBufAlign, 3)) {
+        winTier = t;
+        break;
+      }
+    }
+
+    int32_t observedMaxFree = 0;
+    if (tryChunkedDirect(t.bytes, observedMaxFree)) {
+      winTier = t;
+      break;
+    }
+    if (observedMaxFree > 0 &&
+        static_cast<uint64_t>(observedMaxFree) < knownMaxFreeDmem) {
+      knownMaxFreeDmem = static_cast<uint64_t>(observedMaxFree);
     }
   }
 
-  if (method != 0 && vaOut != 0) {
-    int prot = kernel_get_vmem_protection(
-        g_target.pid, static_cast<intptr_t>(vaOut), kGpuBufBytes);
-    bool writable = (prot >= 0) && ((prot & PROT_WRITE) != 0);
+  if (method == 1 && vaOut != 0) {
+    int prot = -1;
+    bool ok = verifyAndAccept(vaOut, winTier.bytes, prot);
+    // Reihenfolge entscheidend: Geometrie + VA vor gpuDmaEnabled=1 schreiben!
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuRenderTier),
+        winTier.tier);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuTilesW),
+        winTier.tilesW);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuTilesH),
+        winTier.tilesH);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuMaxRows),
+        winTier.maxRows);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuRenderedSeq),
+        0u);
     WriteValue(g_target.sharedAddr +
                    offsetof(CaveIpc::SharedState, gpuAllocMethod),
                method);
     WriteValue(g_target.sharedAddr +
                    offsetof(CaveIpc::SharedState, gpuAllocError),
                static_cast<int32_t>(0));
+    WriteValue(physPtrSlot, physOut);
+    WriteValue(vaPtrSlot, vaOut);
     WriteValue<uint32_t>(g_target.sharedAddr +
                              offsetof(CaveIpc::SharedState, gpuDmaEnabled),
-                         writable ? 1u : 0u);
+                         ok ? 1u : 0u);
+    st.gpuRenderTier = winTier.tier;
+    st.gpuTilesW = winTier.tilesW;
+    st.gpuTilesH = winTier.tilesH;
+    st.gpuMaxRows = winTier.maxRows;
     st.gpuOverlayGpuVa = vaOut;
     st.gpuPhysAddr = physOut;
     st.gpuAllocMethod = method;
-    st.gpuDmaEnabled = writable ? 1u : 0u;
-    Log("GPU-Overlay-Puffer bereit: method=%u va=0x%llx phys=0x%llx "
-        "size=0x%llx prot=0x%x writable=%u",
-        method, static_cast<unsigned long long>(vaOut),
+    st.gpuDmaEnabled = ok ? 1u : 0u;
+    Log("GPU-Overlay-Puffer bereit: Pfad=DirectMemory-GPU-DCB [%s] "
+        "tier=%u(%s) tiles=%ux%u maxRows=%u method=%u type=%d va=0x%llx "
+        "phys=0x%llx size=0x%llx prot=0x%x gpuDmaOk=%u",
+        winTag, winTier.tier, winTier.name, winTier.tilesW, winTier.tilesH,
+        winTier.maxRows, method, winType,
+        static_cast<unsigned long long>(vaOut),
         static_cast<unsigned long long>(physOut),
-        static_cast<unsigned long long>(kGpuBufBytes), prot,
-        writable ? 1u : 0u);
-    return writable;
+        static_cast<unsigned long long>(winTier.bytes), prot, ok ? 1u : 0u);
+    return ok;
   }
 
-  WriteValue(g_target.sharedAddr +
-                 offsetof(CaveIpc::SharedState, gpuAllocError),
-             lastErr ? lastErr : -5);
+  // Fallback-Pfad falls DirectMemory komplett erschoepft ist:
+  // Bounds-geprueftes kompaktes CPU-Overlay (512x256, Tier 2) auf verifizierte
+  // Framebuffer-Ziele ohne DCB-Writes und ohne VA=0-Zugriffe.
+  bool hasValidFb = false;
+  for (uint32_t i = 0; i < CaveIpc::kMaxBuffers; ++i) {
+    if (st.activeBuffers[i] && st.activeWritable[i] &&
+        IsBufferWritable(g_target.pid, st.activeBuffers[i])) {
+      hasValidFb = true;
+      break;
+    }
+  }
+  const int32_t finalErr = lastErr ? lastErr : -5;
+  WriteValue<uint64_t>(physPtrSlot, 0);
+  WriteValue<uint64_t>(vaPtrSlot, 0);
   WriteValue<uint32_t>(
       g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuDmaEnabled), 0u);
-  Log("GPU-Overlay-Puffer Allokation fehlgeschlagen (err=0x%x) -> GPU-Draw "
-      "deaktiviert",
-      static_cast<unsigned>(lastErr));
+  WriteValue<int32_t>(
+      g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuAllocError),
+      finalErr);
+
+  if (hasValidFb) {
+    const RenderTierSpec &fbTier = kTiers[2]; // 512x256 (4x2), maxRows=6
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuRenderTier),
+        fbTier.tier);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuTilesW),
+        fbTier.tilesW);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuTilesH),
+        fbTier.tilesH);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuMaxRows),
+        fbTier.maxRows);
+    WriteValue<uint32_t>(
+        g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuAllocMethod),
+        3u);
+    st.gpuRenderTier = fbTier.tier;
+    st.gpuTilesW = fbTier.tilesW;
+    st.gpuTilesH = fbTier.tilesH;
+    st.gpuMaxRows = fbTier.maxRows;
+    st.gpuAllocMethod = 3u;
+    st.gpuDmaEnabled = 0u;
+    st.gpuAllocError = finalErr;
+    Log("GPU-Overlay-Fallback aktiv: Pfad=Safe-CPU-Fallback (method=3) "
+        "tier=%u(%s) maxRows=%u, Grund=DirectMemory voll belegt "
+        "(lastRc=0x%x availMax=0x%llx) -- keine DCB-Writes, VA=0-geschuetzt",
+        fbTier.tier, fbTier.name, fbTier.maxRows,
+        static_cast<unsigned>(finalErr),
+        static_cast<unsigned long long>(availMaxSize));
+    return true;
+  }
+
+  WriteValue<uint32_t>(
+      g_target.sharedAddr + offsetof(CaveIpc::SharedState, gpuAllocMethod), 0u);
+  Log("GPU-Overlay-Puffer Allokation fehlgeschlagen (lastRc=0x%x, "
+      "availMax=0x%llx, kein validierter FB) -> Overlay deaktiviert",
+      static_cast<unsigned>(finalErr),
+      static_cast<unsigned long long>(availMaxSize));
   return false;
 }
 
@@ -1139,42 +2213,69 @@ bool SyncVideoBuffers() {
     return false;
   }
 
-  if (st.gpuOverlayGpuVa == 0 && st.gpuAllocError == 0 && st.padHookCalls > 0) {
-    InitGpuOverlayBuffer(st);
+  uint64_t newBufs[CaveIpc::kMaxBuffers] = {};
+  uint8_t newWritable[CaveIpc::kMaxBuffers] = {};
+
+  if (st.registeredBuffers[0] != 0) {
+    for (int i = 0; i < CaveIpc::kMaxBuffers; ++i) {
+      uint64_t c = st.registeredBuffers[i];
+      if (c && IsBufferWritable(g_target.pid, c)) {
+        newBufs[i] = c;
+        newWritable[i] = 1;
+      }
+    }
+  } else if (st.activeBuffers[0] && st.activeWritable[0] &&
+             st.activeBuffers[1] && st.activeWritable[1] &&
+             IsBufferWritable(g_target.pid, st.activeBuffers[0]) &&
+             IsBufferWritable(g_target.pid, st.activeBuffers[1])) {
+    for (int i = 0; i < CaveIpc::kMaxBuffers; ++i) {
+      uint64_t c = st.activeBuffers[i];
+      if (c && IsBufferWritable(g_target.pid, c)) {
+        newBufs[i] = c;
+        newWritable[i] = 1;
+      }
+    }
+  } else if (IsVerifiedDisplayBuffer(Offsets::KnownBuffer0,
+                                     Offsets::DisplayBufferSize, "known0",
+                                     true, false) &&
+             IsVerifiedDisplayBuffer(Offsets::KnownBuffer1,
+                                     Offsets::DisplayBufferSize, "known1",
+                                     true, false)) {
+    newBufs[0] = Offsets::KnownBuffer0;
+    newWritable[0] = 1;
+    newBufs[1] = Offsets::KnownBuffer1;
+    newWritable[1] = 1;
+    if (st.maxFlipIndex >= 2) {
+      uint64_t extra = Offsets::KnownBuffer1 + Offsets::DisplayBufferSize;
+      if (IsVerifiedDisplayBuffer(extra, Offsets::DisplayBufferSize, "known2",
+                                  true, false)) {
+        newBufs[2] = extra;
+        newWritable[2] = 1;
+      }
+    }
+  } else if (st.padHookCalls > 0) {
+    uint64_t discBufs[CaveIpc::kMaxBuffers] = {};
+    uint32_t discCount = 0;
+    if (DiscoverDisplayBuffers(discBufs, discCount) && discCount > 0) {
+      for (uint32_t i = 0; i < discCount && i < CaveIpc::kMaxBuffers; ++i) {
+        newBufs[i] = discBufs[i];
+        newWritable[i] = 1;
+      }
+    }
   }
 
   bool changed = false;
   uint32_t activeCount = 0;
   for (int i = 0; i < CaveIpc::kMaxBuffers; ++i) {
-    uint64_t candidate = st.registeredBuffers[i];
-    if (i == 0 && !candidate) {
-      candidate = Offsets::KnownBuffer0;
-    } else if (i == 1 && !candidate) {
-      candidate = Offsets::KnownBuffer1;
-    } else if (i == 2 && !candidate && st.maxFlipIndex >= 2) {
-      uint64_t extra = Offsets::KnownBuffer1 + Offsets::DisplayBufferSize;
-      if (IsBufferWritable(g_target.pid, extra)) {
-        candidate = extra;
-      }
-    }
-
-    uint8_t writable =
-        (candidate && IsBufferWritable(g_target.pid, candidate)) ? 1 : 0;
-    if (!writable && i >= 2) {
-      candidate = 0;
-    }
-
-    if (candidate && writable) {
+    if (newBufs[i] && newWritable[i]) {
       activeCount = static_cast<uint32_t>(i + 1);
     }
-    if (candidate != st.activeBuffers[i] || writable != st.activeWritable[i]) {
-      st.activeBuffers[i] = candidate;
-      st.activeWritable[i] = writable;
+    if (newBufs[i] != st.activeBuffers[i] ||
+        newWritable[i] != st.activeWritable[i]) {
+      st.activeBuffers[i] = newBufs[i];
+      st.activeWritable[i] = newWritable[i];
       changed = true;
     }
-  }
-  if (activeCount < 2 && st.activeBuffers[0] && st.activeBuffers[1]) {
-    activeCount = 2;
   }
 
   if (changed) {
@@ -1195,9 +2296,14 @@ bool SyncVideoBuffers() {
         st.activeWritable[2]);
   }
   if (activeCount != st.numActiveBuffers) {
+    st.numActiveBuffers = activeCount;
     WriteValue(g_target.sharedAddr +
                    offsetof(CaveIpc::SharedState, numActiveBuffers),
                activeCount);
+  }
+
+  if (st.gpuOverlayGpuVa == 0 && st.gpuAllocError == 0 && st.padHookCalls > 0) {
+    InitGpuOverlayBuffer(st);
   }
 
   // Auto-detect HDR10 (A2B10G10R10) vs SDR8 (A8B8G8R8) from live framebuffer
@@ -1262,16 +2368,70 @@ void LogVideoDiagnostics(const char *tag) {
       tag ? tag : "?", static_cast<unsigned long long>(st.lastDcbPtr),
       st.dcbPtrChanges, st.lastDcbFlipMode,
       static_cast<unsigned long long>(st.lastDcbFlipArg));
-  Log("GpuDma(%s): enabled=%u method=%u err=0x%x va=0x%llx phys=0x%llx "
+  const char *pathName =
+      (st.gpuAllocMethod == 1u && st.gpuDmaEnabled == 1u)
+          ? "DirectMemory-GPU-DCB"
+          : (st.gpuAllocMethod == 3u ? "Safe-CPU-Fallback" : "Inaktiv");
+  Log("GpuDma(%s): pfad=%s tier=%u tiles=%ux%u maxRows=%u enabled=%u "
+      "method=%u err=0x%x va=0x%llx phys=0x%llx targetFb=0x%llx seq=%u/%u "
       "frames=%u dropped=%u dropReason=%u cursor=0x%llx endBound=0x%llx",
-      tag ? tag : "?", st.gpuDmaEnabled, st.gpuAllocMethod,
+      tag ? tag : "?", pathName, st.gpuRenderTier, st.gpuTilesW, st.gpuTilesH,
+      st.gpuMaxRows, st.gpuDmaEnabled, st.gpuAllocMethod,
       static_cast<unsigned>(st.gpuAllocError),
       static_cast<unsigned long long>(st.gpuOverlayGpuVa),
-      static_cast<unsigned long long>(st.gpuPhysAddr), st.gpuDmaFrames,
-      st.gpuDmaDropped, st.gpuLastDropReason,
+      static_cast<unsigned long long>(st.gpuPhysAddr),
+      static_cast<unsigned long long>(st.gpuLastTargetFb), st.gpuRenderedSeq,
+      st.snapshotSeq, st.gpuDmaFrames, st.gpuDmaDropped, st.gpuLastDropReason,
       static_cast<unsigned long long>(st.gpuLastDcbCursor),
       static_cast<unsigned long long>(st.gpuLastDcbEndBound));
-  if (st.lastDcbPtr > 0x10000000ULL) {
+
+  if (st.gpuLastDropReason != 0) {
+    static const char *const kDropDesc[] = {
+        "OK",
+        "GPU-DMA deaktiviert / kein method=1 Puffer",
+        "ungueltiger DCB-Cursor (+0x10) oder startPtr",
+        "zu wenig DCB-Ring-Headroom vor SetFlip",
+        "kein gueltiger/beschreibbarer Swapchain-Framebuffer",
+        "GPU-Quell-VA ungueltig (kein DirectMemory / nicht aligned)",
+        "Framebuffer-Ziel-VA ungueltig (0 / <4GB / nicht aligned)",
+        "DCB-Objekt-Pointer ungueltig",
+    };
+    const uint32_t r = st.gpuLastDropReason;
+    const char *desc = (r < sizeof(kDropDesc) / sizeof(kDropDesc[0]))
+                           ? kDropDesc[r]
+                           : "unbekannt";
+    Log("GpuDma(%s): DROP%u - %s", tag ? tag : "?", r, desc);
+  }
+
+  const bool isFirstOpen = tag && strcmp(tag, "first_open") == 0;
+  const bool isPostOpen = tag && strcmp(tag, "post_open") == 0;
+  if (isFirstOpen && st.padHookCalls > 0 && IsReady()) {
+    uint32_t klibH = 0;
+    if (ResolveLibKernel(klibH)) {
+      const uint64_t fnVq = SymInMod(klibH, "sceKernelVirtualQuery");
+      if (fnVq) {
+        const ScratchSlots sc = GetScratchSlots();
+        for (int bi = 0; bi < 2; ++bi) {
+          uint64_t b = st.activeBuffers[bi];
+          if (!b) continue;
+          VirtualQueryInfo vq{};
+          WriteMem(sc.vqInfo, &vq, sizeof(vq));
+          int32_t rcVq = static_cast<int32_t>(
+              Invoker::CallAbs(fnVq, b, 0, sc.vqInfo, sizeof(vq)));
+          ReadMem(sc.vqInfo, &vq, sizeof(vq));
+          vq.name[sizeof(vq.name) - 1] = '\0';
+          Log("BufVQ(%s, %d): addr=0x%llx rc=0x%x [0x%llx..0x%llx) "
+              "prot=0x%x mtype=%d flags=0x%x name='%s'",
+              tag, bi, static_cast<unsigned long long>(b),
+              static_cast<unsigned>(rcVq),
+              static_cast<unsigned long long>(vq.start),
+              static_cast<unsigned long long>(vq.end), vq.protection,
+              vq.memoryType, static_cast<unsigned>(vq.flags), vq.name);
+        }
+      }
+    }
+  }
+  if (!isPostOpen && st.lastDcbPtr > 0x10000000ULL) {
     uint64_t dcbWin[40] = {}; // [0..7] = -0x40..-0x08, [8..39] = +0x00..+0xF8
     const bool okBefore =
         ReadMem(st.lastDcbPtr - 0x40ULL, dcbWin, 8 * sizeof(uint64_t));

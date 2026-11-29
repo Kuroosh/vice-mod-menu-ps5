@@ -46,34 +46,35 @@ inline CaveIpc::SharedState *Shared() {
 }
 
 // ---------------------------------------------------------------------------
-// GPU-/DCB-Overlay-Pfad: PM4 PACKET3_DMA_DATA (Opcode 0x50)
+// GPU-/DCB-Overlay-Pfad: PM4 PACKET3_DMA_DATA (Opcode 0x50) + Adaptive Tiers
 // ---------------------------------------------------------------------------
 // 3840x2160 Framebuffer: 30 x 128x128 (64 KB) Makro-Kacheln pro Zeile.
-// Overlay liegt exakt auf Kachelgrenzen: X=2560 (20*128), Y=256 (2*128),
-// Breite=1024 (8 Kacheln), Hoehe=640 (5 Kachelzeilen) => 5 x 512 KB = 2.5 MB.
+// Unterstuetzte Tiers je nach verfuegbarem DirectMemory:
+//   Tier 0: 8x5 (1024x640, 2.5 MB = 0x280000)
+//   Tier 1: 5x3 ( 640x384, 960 KB = 0x0F0000)
+//   Tier 2: 4x2 ( 512x256, 512 KB = 0x080000)
+//   Tier 3: 4x1 ( 512x128, 256 KB = 0x040000)
 constexpr uint32_t kBlocksPerRow = 30;
-constexpr uint32_t kTileX0 = 20; // 2560 / 128
-constexpr uint32_t kTileY0 = 2;  // 256 / 128
-constexpr uint32_t kTilesW = 8;  // 1024 / 128
-constexpr uint32_t kTilesH = 5;  // 640 / 128
+constexpr uint32_t kTileY0 = 2; // Y = 256
 constexpr uint32_t kTileBytes = 65536u;
-constexpr uint32_t kTileRowBytes = kTilesW * kTileBytes; // 524,288 Bytes (512 KB)
+constexpr uint32_t kRows = CaveIpc::kMaxRows; // 8
+constexpr uint32_t kMaxHeaderH = 120;
+constexpr uint32_t kBorder = 2;
+constexpr uint32_t kLeftBar = 6;
 
-constexpr int      kScale      = 3;
-constexpr uint32_t kGlyph      = 8 * kScale; // 24 px
-constexpr int      kTitleScale = 5;
-constexpr int      kSubScale   = 3;
-constexpr uint32_t kRows       = CaveIpc::kMaxRows; // 8
-constexpr uint32_t kHeaderH    = 124;
-constexpr uint32_t kLineH      = 4;
-constexpr uint32_t kRowsTop    = kHeaderH + kLineH; // 128
-constexpr uint32_t kRowH       = 52;                // 8 * 52 = 416
-constexpr uint32_t kFooterH    = 96;                // 128 + 416 + 96 = 640
-constexpr uint32_t kW          = kTilesW * 128u;    // 1024
-constexpr uint32_t kH          = kTilesH * 128u;    // 640
-constexpr uint32_t kPadX       = 24;
-constexpr uint32_t kBorder     = 2;
-constexpr uint32_t kLeftBar    = 4;
+struct UiLayout {
+  uint8_t tilesW, tilesH;
+  uint8_t scale, titleScale, subScale, padX;
+  uint8_t headerH, lineH, rowH, footerH;
+  uint8_t titleY, subY, footY1, footY2;
+};
+
+static const UiLayout kLayouts[4] = {
+    {8, 5, 3, 5, 3, 24, 120, 4, 52, 100, 18, 74, 16, 54}, // Tier 0: 1024x640
+    {5, 3, 2, 3, 2, 20,  68, 2, 32,  58, 10, 42, 10, 34}, // Tier 1:  640x384
+    {4, 2, 2, 3, 1, 16,  54, 2, 26,  44,  8, 38,  8, 24}, // Tier 2:  512x256
+    {4, 1, 1, 2, 1, 16,  28, 2, 14,  28,  2, 19,  4, 16}, // Tier 3:  512x128
+};
 
 [[gnu::noinline]] uint32_t PackColor(uint8_t r, uint8_t g, uint8_t b,
                                      uint32_t effMode) {
@@ -91,18 +92,14 @@ constexpr uint32_t kLeftBar    = 4;
          (static_cast<uint32_t>(b) << 16) | 0xFF000000u;
 }
 
-// Intra-Tile-Offset innerhalb einer 128x128 Kachel + Ziel-Kachelindex im
-// privaten GPU-Overlay-Puffer (8 Kacheln breit, 5 Kacheln hoch).
-inline uint64_t OverlayBufTiledOffset(uint32_t x, uint32_t y) {
-  uint32_t o = ((x & 3u) << 2) | ((y & 7u) << 4) | (((x >> 2) & 1u) << 7) |
-               ((((x >> 3) ^ (y >> 3)) & 1u) << 8) |
-               ((((x >> 4) ^ (y >> 4)) & 1u) << 9) |
-               ((((x >> 6) ^ (y >> 5)) & 1u) << 10) |
-               ((((x >> 5) ^ (y >> 6)) & 1u) << 11) |
-               (((y >> 3) & 1u) << 12) | (((x >> 4) & 1u) << 13) |
-               (((y >> 6) & 1u) << 14) | (((x >> 6) & 1u) << 15);
-  uint64_t tile = static_cast<uint64_t>(y >> 7) * kTilesW + (x >> 7);
-  return (tile << 16) | o;
+inline uint32_t IntraTileOffset(uint32_t x, uint32_t y) {
+  return ((x & 3u) << 2) | ((y & 7u) << 4) | (((x >> 2) & 1u) << 7) |
+         ((((x >> 3) ^ (y >> 3)) & 1u) << 8) |
+         ((((x >> 4) ^ (y >> 4)) & 1u) << 9) |
+         ((((x >> 6) ^ (y >> 5)) & 1u) << 10) |
+         ((((x >> 5) ^ (y >> 6)) & 1u) << 11) |
+         (((y >> 3) & 1u) << 12) | (((x >> 4) & 1u) << 13) |
+         (((y >> 6) & 1u) << 14) | (((x >> 6) & 1u) << 15);
 }
 
 inline uint32_t StrLen(const char *s, uint32_t maxLen) {
@@ -146,117 +143,207 @@ struct Palette {
   uint32_t rowAlt;
   uint32_t cyan;
   uint32_t selBg;
-  uint32_t selAccent;
   uint32_t text;
   uint32_t textDim;
-  uint32_t valOn;
   uint32_t valOff;
   uint32_t footerText;
-  uint32_t promoCyan;
 };
 
-inline uint32_t SamplePixel(const CaveIpc::OverlaySnapshot &s,
-                            const Palette &pal, const uint32_t *headerGrad,
-                            const uint32_t *textLen, const uint32_t *valLen,
-                            const uint32_t *valX, uint32_t titleLen,
-                            uint32_t subLen, uint32_t footerLen,
-                            uint32_t promoLen, uint32_t x, uint32_t y) {
-  if (x < kBorder || x >= kW - kBorder || y < kBorder || y >= kH - kBorder) {
+[[gnu::noinline]] uint32_t SamplePixel(
+    const UiLayout &lay, const CaveIpc::OverlaySnapshot &s, const Palette &pal,
+    const uint32_t *headerGrad, const uint32_t *textLen, const uint32_t *valLen,
+    const uint32_t *valX, uint32_t titleLen, uint32_t subLen,
+    uint32_t footerLen, uint32_t counterLen, uint32_t counterX,
+    uint32_t promoLen, uint32_t x, uint32_t y) {
+  const uint32_t w = static_cast<uint32_t>(lay.tilesW) * 128u;
+  const uint32_t h = static_cast<uint32_t>(lay.tilesH) * 128u;
+  const uint32_t rowsTop =
+      static_cast<uint32_t>(lay.headerH) + static_cast<uint32_t>(lay.lineH);
+
+  if (x < kBorder || x >= w - kBorder || y < kBorder || y >= h - kBorder) {
     return pal.cyan;
   }
-  if (y < kHeaderH) {
-    if (TextAtBold(s.title, titleLen, kPadX, 16u, kTitleScale, x, y)) {
+  if (y < lay.headerH) {
+    if (x < kBorder + kLeftBar) {
+      return pal.cyan;
+    }
+    if (TextAtBold(s.title, titleLen, lay.padX, lay.titleY, lay.titleScale, x,
+                   y)) {
       return pal.text;
     }
-    if (TextAtScaled(s.subtitle, subLen, kPadX, 72u, kSubScale, x, y)) {
+    if (TextAtScaled(s.subtitle, subLen, lay.padX, lay.subY, lay.subScale, x,
+                     y)) {
       return pal.cyan;
     }
     return headerGrad[y];
   }
-  if (y < kRowsTop) {
+  if (y < rowsTop) {
     return pal.cyan;
   }
-  if (y >= kH - kFooterH) {
-    uint32_t fTop = kH - kFooterH;
+  if (y >= h - lay.footerH) {
+    uint32_t fTop = h - lay.footerH;
     if (y - fTop < 2u) {
       return pal.cyan;
     }
-    if (TextAtScaled(s.footer, footerLen, kPadX, fTop + 14u, kSubScale, x, y)) {
+    if (TextAtScaled(s.footer, footerLen, lay.padX, fTop + lay.footY1,
+                     lay.subScale, x, y)) {
       return pal.footerText;
     }
-    if (TextAtScaled(s.promoFooter, promoLen, kPadX, fTop + 50u, kSubScale, x,
-                     y)) {
-      return pal.promoCyan;
+    if (counterLen > 0u && x >= counterX &&
+        TextAtScaled(s.counter, counterLen, counterX, fTop + lay.footY1,
+                     lay.subScale, x, y)) {
+      return pal.cyan;
+    }
+    if (TextAtScaled(s.promoFooter, promoLen, lay.padX, fTop + lay.footY2,
+                     lay.subScale, x, y)) {
+      return pal.cyan;
     }
     return pal.panelBg;
   }
 
-  uint32_t r = (y - kRowsTop) / kRowH;
-  if (static_cast<int32_t>(r) >= s.count) {
+  uint32_t r = (y - rowsTop) / lay.rowH;
+  if (static_cast<int32_t>(r) >= s.count || r >= kRows) {
     return pal.panelBg;
   }
 
   const CaveIpc::OverlayRow &it = s.rows[r];
   bool sel = (s.first + static_cast<int32_t>(r)) == s.selected;
-  if (sel && x < kBorder + kLeftBar) {
-    return pal.selAccent;
+  uint32_t rTop = rowsTop + r * lay.rowH;
+  if (sel) {
+    if (x < kBorder + kLeftBar || y == rTop || y == rTop + lay.rowH - 1u) {
+      return pal.cyan;
+    }
   }
   uint32_t bg = sel ? pal.selBg : ((r & 1u) ? pal.rowAlt : pal.panelBg);
 
   uint32_t fg = it.disabled ? pal.textDim : pal.text;
   if (it.disabled && textLen[r] >= 8u && it.text[0] == 'h' &&
       it.text[1] == 't' && it.text[4] == 's') {
-    fg = pal.promoCyan;
+    fg = pal.cyan;
   }
-  uint32_t ty = kRowsTop + r * kRowH + (kRowH - kGlyph) / 2u;
+  uint32_t glyph = 8u * lay.scale;
+  uint32_t ty = rTop + (lay.rowH - glyph) / 2u;
 
-  if (y >= ty && y < ty + kGlyph) {
-    if (x >= kPadX &&
-        TextAtScaled(it.text, textLen[r], kPadX, ty, kScale, x, y)) {
+  if (y >= ty && y < ty + glyph) {
+    if (x >= lay.padX &&
+        TextAtScaled(it.text, textLen[r], lay.padX, ty, lay.scale, x, y)) {
       return fg;
     }
     if (valLen[r] > 0u && x >= valX[r] &&
-        TextAtScaled(it.value, valLen[r], valX[r], ty, kScale, x, y)) {
-      if (valLen[r] == 4u && it.value[0] == '[' && it.value[1] == 'O' &&
-          it.value[2] == 'N') {
-        return pal.valOn;
+        TextAtScaled(it.value, valLen[r], valX[r], ty, lay.scale, x, y)) {
+      if (valLen[r] == 2u && it.value[0] == 'O' && it.value[1] == 'N') {
+        return pal.cyan;
       }
-      if (valLen[r] == 5u && it.value[0] == '[' && it.value[1] == 'O' &&
-          it.value[2] == 'F') {
+      if (valLen[r] == 3u && it.value[0] == 'O' && it.value[1] == 'F') {
         return pal.valOff;
       }
-      return fg;
+      return sel ? pal.cyan : fg;
     }
   }
   return bg;
 }
 
-[[gnu::noinline]] void RenderOverlayToGpuBuf(
-    uint8_t *gpuBuf, const CaveIpc::OverlaySnapshot &snap, const Palette &pal,
-    const uint32_t *headerGrad, const uint32_t *textLen, const uint32_t *valLen,
-    const uint32_t *valX, uint32_t titleLen, uint32_t subLen,
-    uint32_t footerLen, uint32_t promoLen) {
-  for (uint32_t y = 0; y < kH; ++y) {
-    for (uint32_t x = 0; x < kW; ++x) {
-      uint32_t px = SamplePixel(snap, pal, headerGrad, textLen, valLen, valX,
-                                titleLen, subLen, footerLen, promoLen, x, y);
+[[gnu::noinline]] void RenderOverlayToBuf(uint8_t *dstBuf, uint32_t tileX0,
+                                          uint32_t tileY0, uint32_t blockStride,
+                                          const UiLayout &lay,
+                                          const CaveIpc::SharedState *st) {
+  const CaveIpc::OverlaySnapshot &snap = st->overlay;
+  int32_t count = snap.count;
+  if (count < 1) count = 1;
+  if (count > static_cast<int32_t>(kRows)) count = static_cast<int32_t>(kRows);
+
+  uint32_t effMode = st->colorMode;
+  if (effMode == CaveIpc::COLOR_AUTO) {
+    effMode = st->detectedHdr ? CaveIpc::COLOR_HDR10 : CaveIpc::COLOR_SDR_RGBA;
+  }
+
+  const Palette pal = {
+      PackColor(14, 10, 28, effMode),
+      PackColor(20, 14, 38, effMode),
+      PackColor(0, 238, 255, effMode),
+      PackColor(210, 25, 130, effMode),
+      PackColor(246, 244, 255, effMode),
+      PackColor(185, 175, 215, effMode),
+      PackColor(150, 140, 175, effMode),
+      PackColor(210, 204, 235, effMode),
+  };
+
+  uint32_t headerGrad[kMaxHeaderH];
+  const uint32_t hDenom = (lay.headerH > 1u) ? (lay.headerH - 1u) : 1u;
+  for (uint32_t hy = 0; hy < lay.headerH; ++hy) {
+    uint32_t t = (hy * 256u) / hDenom;
+    headerGrad[hy] = PackColor(static_cast<uint8_t>(220u - ((175u * t) >> 8)),
+                               static_cast<uint8_t>(30u - ((12u * t) >> 8)),
+                               static_cast<uint8_t>(140u - ((55u * t) >> 8)),
+                               effMode);
+  }
+
+  const uint32_t w = static_cast<uint32_t>(lay.tilesW) * 128u;
+  const uint32_t h = static_cast<uint32_t>(lay.tilesH) * 128u;
+  const uint32_t glyph = 8u * lay.scale;
+  uint32_t textLen[kRows];
+  uint32_t valLen[kRows];
+  uint32_t valX[kRows];
+  for (int32_t i = 0; i < count; ++i) {
+    textLen[i] = StrLen(snap.rows[i].text, CaveIpc::kMaxTextLen);
+    valLen[i] = StrLen(snap.rows[i].value, CaveIpc::kMaxValLen);
+    uint32_t vw = valLen[i] * glyph;
+    valX[i] = (vw + lay.padX < w) ? (w - lay.padX - vw) : lay.padX;
+  }
+  uint32_t titleLen = StrLen(snap.title, CaveIpc::kMaxTextLen);
+  uint32_t subLen = StrLen(snap.subtitle, CaveIpc::kMaxTextLen);
+  uint32_t footerLen = StrLen(snap.footer, 32);
+  uint32_t counterLen = StrLen(snap.counter, 12);
+  uint32_t cw = counterLen * (8u * lay.subScale);
+  uint32_t counterX = (cw + lay.padX < w) ? (w - lay.padX - cw) : lay.padX;
+  uint32_t promoLen = StrLen(snap.promoFooter, CaveIpc::kMaxTextLen);
+
+  for (uint32_t y = 0; y < h; ++y) {
+    for (uint32_t x = 0; x < w; ++x) {
+      uint32_t px =
+          SamplePixel(lay, snap, pal, headerGrad, textLen, valLen, valX,
+                      titleLen, subLen, footerLen, counterLen, counterX,
+                      promoLen, x, y);
+      uint64_t tile =
+          static_cast<uint64_t>(tileY0 + (y >> 7)) * blockStride +
+          (tileX0 + (x >> 7));
       *reinterpret_cast<volatile uint32_t *>(
-          gpuBuf + OverlayBufTiledOffset(x, y)) = px;
+          dstBuf + ((tile << 16) | IntraTileOffset(x, y))) = px;
     }
   }
 }
 
-// Schreibt kTilesH (5) PM4 PACKET3_DMA_DATA-Pakete (je 7 Dwords = 28 Bytes,
-// gesamt 140 Bytes) in den DCB-Ring, um die 5 Kachelzeilen (je 512 KB) aus
-// dem GPU-Overlay-Puffer in den aktuellen Swapchain-Framebuffer zu kopieren.
+[[gnu::noinline]] bool ValidVa(uint64_t addr, uint64_t alignMask) {
+  return addr >= 0x100000000ULL && addr < 0x1000000000000ULL &&
+         (addr & alignMask) == 0;
+}
+
+[[gnu::noinline]] bool DropDma(CaveIpc::SharedState *s, uint32_t reason) {
+  s->gpuLastDropReason = reason;
+  s->gpuDmaDropped = s->gpuDmaDropped + 1u;
+  return false;
+}
+
+// Schreibt lay.tilesH PM4 PACKET3_DMA_DATA-Pakete (je 7 Dwords = 28 Bytes)
+// in den DCB-Ring, um die aktiven Kachelzeilen (je tilesW * 64 KB) in den
+// Swapchain-Framebuffer zu kopieren.
 [[gnu::noinline]] bool EnqueueGpuOverlayDma(CaveIpc::SharedState *s,
                                             uint64_t dcbObjPtr,
-                                            uint64_t targetFbAddr) {
-  if (!dcbObjPtr || dcbObjPtr < 0x100000000ULL ||
-      dcbObjPtr >= 0x10000000000ULL || (dcbObjPtr & 7ULL) != 0) {
-    s->gpuLastDropReason = 2;
-    s->gpuDmaDropped = s->gpuDmaDropped + 1u;
-    return false;
+                                            uint64_t targetFbAddr,
+                                            const UiLayout &lay) {
+  if (s->gpuDmaEnabled != 1u || s->gpuAllocMethod != 1u) {
+    return DropDma(s, 1);
+  }
+  uint64_t srcBase = s->gpuOverlayGpuVa;
+  if (!ValidVa(srcBase, 0x3FFFULL)) {
+    return DropDma(s, 5);
+  }
+  s->gpuLastTargetFb = targetFbAddr;
+  if (!ValidVa(targetFbAddr, 0x3FFFULL)) {
+    return DropDma(s, 6);
+  }
+  if (!ValidVa(dcbObjPtr, 7ULL)) {
+    return DropDma(s, 7);
   }
 
   volatile uint64_t *dcbQ = reinterpret_cast<volatile uint64_t *>(dcbObjPtr);
@@ -264,17 +351,12 @@ inline uint32_t SamplePixel(const CaveIpc::OverlaySnapshot &s,
   uint64_t cursorPtr = dcbQ[2]; // Verifizierter DCB-Cursor bei +0x10
   s->gpuLastDcbCursor = cursorPtr;
 
-  if ((cursorPtr & 3ULL) != 0 || cursorPtr < 0x100000000ULL ||
-      cursorPtr >= 0x10000000000ULL) {
-    s->gpuLastDropReason = 2;
-    s->gpuDmaDropped = s->gpuDmaDropped + 1u;
-    return false;
+  if (!ValidVa(cursorPtr, 3ULL)) {
+    return DropDma(s, 2);
   }
-  if (startPtr >= 0x100000000ULL && startPtr < 0x10000000000ULL &&
-      cursorPtr < startPtr) {
-    s->gpuLastDropReason = 2;
-    s->gpuDmaDropped = s->gpuDmaDropped + 1u;
-    return false;
+  if (ValidVa(startPtr, 0ULL) &&
+      (cursorPtr < startPtr || (cursorPtr - startPtr) > 0x1000000ULL)) {
+    return DropDma(s, 2);
   }
 
   // Suche engsten gueltigen End-Bound > cursorPtr im DCB-Struct (+0x00..+0x78).
@@ -289,55 +371,41 @@ inline uint32_t SamplePixel(const CaveIpc::OverlaySnapshot &s,
   }
   s->gpuLastDcbEndBound = endPtr;
 
-  // 5 Pakete * 7 Dwords * 4 Bytes = 140 Bytes (0x8C), plus 0x120 Bytes Reserve
-  // fuer sceAgcDcbSetFlip (welches 0x100 Bytes schreibt).
-  constexpr uint32_t kPm4Bytes = kTilesH * 7u * 4u; // 140 Bytes
+  const uint32_t tilesW = lay.tilesW;
+  const uint32_t tilesH = lay.tilesH;
+  const uint32_t tileRowBytes = tilesW * kTileBytes;
+  const uint32_t fbTileX0 = kBlocksPerRow - tilesW;
+  const uint32_t pm4Bytes = tilesH * 7u * 4u;
   constexpr uint64_t kFlipReserve = 0x120ULL;
-  constexpr uint64_t kNeeded = kPm4Bytes + kFlipReserve;
+  const uint64_t needed = static_cast<uint64_t>(pm4Bytes) + kFlipReserve;
 
-  if (endPtr != 0) {
-    if ((endPtr - cursorPtr) < kNeeded) {
-      s->gpuLastDropReason = 3;
-      s->gpuDmaDropped = s->gpuDmaDropped + 1u;
-      return false;
-    }
-  } else {
-    // Kein expliziter End-Bound gefunden: strikt innerhalb der aktuellen 16-KB-Seite bleiben.
-    if (((cursorPtr & 0x3FFFULL) + kNeeded) > 0x4000ULL) {
-      s->gpuLastDropReason = 3;
-      s->gpuDmaDropped = s->gpuDmaDropped + 1u;
-      return false;
-    }
+  bool hasRoom = (endPtr != 0)
+                     ? ((endPtr - cursorPtr) >= needed)
+                     : (((cursorPtr & 0x3FFFULL) + needed) <= 0x4000ULL);
+  if (!hasRoom) {
+    return DropDma(s, 3);
   }
 
-  uint64_t srcBase = s->gpuOverlayGpuVa;
   volatile uint32_t *ring = reinterpret_cast<volatile uint32_t *>(cursorPtr);
 
-  for (uint32_t tr = 0; tr < kTilesH; ++tr) {
-    uint64_t srcVa = srcBase + static_cast<uint64_t>(tr) * kTileRowBytes;
+  for (uint32_t tr = 0; tr < tilesH; ++tr) {
+    uint64_t srcVa = srcBase + static_cast<uint64_t>(tr) * tileRowBytes;
     uint64_t dstTileIdx =
-        static_cast<uint64_t>(kTileY0 + tr) * kBlocksPerRow + kTileX0;
+        static_cast<uint64_t>(kTileY0 + tr) * kBlocksPerRow + fbTileX0;
     uint64_t dstVa = targetFbAddr + (dstTileIdx << 16);
 
     uint32_t baseDw = tr * 7u;
-    // PACKET3(DMA_DATA = 0x50, 5) -> 1 Header + 6 Body-Dwords = 7 Dwords
     ring[baseDw + 0] = 0xC0055000u;
-    // DW1: engine=ME(0), dst_sel=0 (DAS/Memory), src_sel=0 (DAS/Memory)
-    ring[baseDw + 1] = 0x00000000u;
+    ring[baseDw + 1] = (tr + 1u == tilesH) ? 0x80000000u : 0x00000000u;
     ring[baseDw + 2] = static_cast<uint32_t>(srcVa & 0xFFFFFFFFu);
     ring[baseDw + 3] = static_cast<uint32_t>((srcVa >> 32) & 0xFFFFFFFFu);
     ring[baseDw + 4] = static_cast<uint32_t>(dstVa & 0xFFFFFFFFu);
     ring[baseDw + 5] = static_cast<uint32_t>((dstVa >> 32) & 0xFFFFFFFFu);
-    // DW6: byte_count (Bits 25:0), CP_SYNC (Bit 31) beim letzten Paket
-    uint32_t cmd = kTileRowBytes & 0x03FFFFFFu;
-    if (tr + 1u == kTilesH) {
-      cmd |= 0x80000000u;
-    }
-    ring[baseDw + 6] = cmd;
+    ring[baseDw + 6] = tileRowBytes & 0x001FFFFFu;
   }
 
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  dcbQ[2] = cursorPtr + kPm4Bytes;
+  dcbQ[2] = cursorPtr + pm4Bytes;
   s->gpuDmaFrames = s->gpuDmaFrames + 1u;
   s->gpuLastDropReason = 0;
   return true;
@@ -348,7 +416,10 @@ void DrawOverlayGpuIfReady(CaveIpc::SharedState *s, uint64_t dcbObjPtr,
   if (!s || !s->overlay.menuOpen || s->overlay.busy) {
     return;
   }
-  if (!s->gpuDmaEnabled || !s->gpuOverlayGpuVa) {
+  const uint32_t method = s->gpuAllocMethod;
+  const bool isGpuDma = (method == 1u && s->gpuDmaEnabled == 1u);
+  const bool isSafeCpuFallback = (method == 3u);
+  if (!isGpuDma && !isSafeCpuFallback) {
     s->gpuLastDropReason = 1;
     return;
   }
@@ -357,7 +428,9 @@ void DrawOverlayGpuIfReady(CaveIpc::SharedState *s, uint64_t dcbObjPtr,
   if (__atomic_exchange_n(&s->drawLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
     return;
   }
-  if (!s->overlay.menuOpen || s->overlay.busy) {
+  uint64_t gpuBuf = s->gpuOverlayGpuVa;
+  if (!s->overlay.menuOpen || s->overlay.busy ||
+      (isGpuDma && !ValidVa(gpuBuf, 0x3FFFULL))) {
     __atomic_store_n(&s->drawLock, 0u, __ATOMIC_RELEASE);
     return;
   }
@@ -369,88 +442,55 @@ void DrawOverlayGpuIfReady(CaveIpc::SharedState *s, uint64_t dcbObjPtr,
   uint32_t cur = (requestedIdx >= 0 && static_cast<uint32_t>(requestedIdx) < n)
                      ? static_cast<uint32_t>(requestedIdx)
                      : 0u;
+  uint32_t prev = (lastIdx >= 0 && static_cast<uint32_t>(lastIdx) < n)
+                      ? static_cast<uint32_t>(lastIdx)
+                      : cur;
 
   uint64_t targetAddr = 0;
-  if (s->activeWritable[cur] != 0 && s->activeBuffers[cur] != 0) {
-    targetAddr = s->activeBuffers[cur];
-  } else if (lastIdx >= 0 && static_cast<uint32_t>(lastIdx) < n) {
-    uint32_t prev = static_cast<uint32_t>(lastIdx);
-    if (s->activeWritable[prev] != 0 && s->activeBuffers[prev] != 0) {
-      targetAddr = s->activeBuffers[prev];
+  for (uint32_t ci = 0; ci < n + 2u; ++ci) {
+    uint32_t idx = (ci == 0u) ? cur : ((ci == 1u) ? prev : (ci - 2u));
+    if (s->activeWritable[idx] != 0 &&
+        ValidVa(s->activeBuffers[idx], 0x3FFFULL)) {
+      targetAddr = s->activeBuffers[idx];
+      break;
     }
   }
   if (targetAddr == 0) {
-    for (uint32_t i = 0; i < n; ++i) {
-      if (s->activeWritable[i] != 0 && s->activeBuffers[i] != 0) {
-        targetAddr = s->activeBuffers[i];
-        break;
-      }
-    }
-  }
-  if (targetAddr == 0) {
-    s->gpuLastDropReason = 4;
-    s->gpuDmaDropped = s->gpuDmaDropped + 1u;
+    s->gpuLastTargetFb = 0;
+    DropDma(s, 4);
     __atomic_store_n(&s->drawLock, 0u, __ATOMIC_RELEASE);
     return;
   }
 
-  // Pixel nur neu in gpuOverlayGpuVa rendern, wenn sich der Snapshot geaendert hat.
+  uint32_t tier = s->gpuRenderTier;
+  if (tier > 3u) {
+    tier = 0u;
+  }
+  const UiLayout &lay = kLayouts[tier];
+
   uint32_t curSeq = s->snapshotSeq;
-  if (s->gpuRenderedSeq == 0 || s->gpuRenderedSeq != curSeq) {
-    const CaveIpc::OverlaySnapshot &snap = s->overlay;
-    int32_t count = snap.count;
-    if (count < 1) count = 1;
-    if (count > static_cast<int32_t>(kRows)) count = static_cast<int32_t>(kRows);
-
-    uint32_t effMode = s->colorMode;
-    if (effMode == CaveIpc::COLOR_AUTO) {
-      effMode = s->detectedHdr ? CaveIpc::COLOR_HDR10 : CaveIpc::COLOR_SDR_RGBA;
+  if (isSafeCpuFallback || s->gpuRenderedSeq == 0 ||
+      s->gpuRenderedSeq != curSeq) {
+    if (isSafeCpuFallback) {
+      // Bounds-gepruefter CPU-Fallback (keine DCB-Writes, kein GPU-DMA).
+      s->gpuLastTargetFb = targetAddr;
+      RenderOverlayToBuf(reinterpret_cast<uint8_t *>(targetAddr),
+                         kBlocksPerRow - lay.tilesW, kTileY0, kBlocksPerRow, lay,
+                         s);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      s->gpuDmaFrames = s->gpuDmaFrames + 1u;
+      s->gpuLastDropReason = 0;
+    } else {
+      RenderOverlayToBuf(reinterpret_cast<uint8_t *>(gpuBuf), 0u, 0u,
+                         lay.tilesW, lay, s);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      s->gpuRenderedSeq = curSeq ? curSeq : 1u;
     }
-
-    const Palette pal = {
-        PackColor(14, 10, 28, effMode),
-        PackColor(20, 14, 38, effMode),
-        PackColor(0, 235, 255, effMode),
-        PackColor(210, 25, 130, effMode),
-        PackColor(0, 240, 255, effMode),
-        PackColor(246, 244, 255, effMode),
-        PackColor(185, 175, 215, effMode),
-        PackColor(0, 245, 255, effMode),
-        PackColor(150, 140, 175, effMode),
-        PackColor(210, 204, 235, effMode),
-        PackColor(0, 240, 255, effMode),
-    };
-
-    uint32_t headerGrad[kHeaderH];
-    for (uint32_t hy = 0; hy < kHeaderH; ++hy) {
-      uint32_t r = 220u - ((220u - 45u) * hy) / (kHeaderH - 1u);
-      uint32_t g = 30u - ((30u - 18u) * hy) / (kHeaderH - 1u);
-      uint32_t b = 140u - ((140u - 85u) * hy) / (kHeaderH - 1u);
-      headerGrad[hy] = PackColor(static_cast<uint8_t>(r), static_cast<uint8_t>(g),
-                                 static_cast<uint8_t>(b), effMode);
-    }
-
-    uint32_t textLen[kRows];
-    uint32_t valLen[kRows];
-    uint32_t valX[kRows];
-    for (int32_t i = 0; i < count; ++i) {
-      textLen[i] = StrLen(snap.rows[i].text, CaveIpc::kMaxTextLen);
-      valLen[i] = StrLen(snap.rows[i].value, CaveIpc::kMaxValLen);
-      valX[i] = kW - kPadX - valLen[i] * kGlyph;
-    }
-    uint32_t titleLen = StrLen(snap.title, CaveIpc::kMaxTextLen);
-    uint32_t subLen = StrLen(snap.subtitle, CaveIpc::kMaxTextLen);
-    uint32_t footerLen = StrLen(snap.footer, 32);
-    uint32_t promoLen = StrLen(snap.promoFooter, CaveIpc::kMaxTextLen);
-
-    RenderOverlayToGpuBuf(reinterpret_cast<uint8_t *>(s->gpuOverlayGpuVa),
-                          snap, pal, headerGrad, textLen, valLen, valX,
-                          titleLen, subLen, footerLen, promoLen);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    s->gpuRenderedSeq = curSeq ? curSeq : 1u;
   }
 
-  EnqueueGpuOverlayDma(s, dcbObjPtr, targetAddr);
+  if (isGpuDma) {
+    EnqueueGpuOverlayDma(s, dcbObjPtr, targetAddr, lay);
+  }
   __atomic_store_n(&s->drawLock, 0u, __ATOMIC_RELEASE);
 }
 
