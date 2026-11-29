@@ -1,7 +1,9 @@
+## First Mod Menu for GTA VI
+
 <img src="assets/1.jpg" alt="GPU Mod Menu Ingame auf PS5" width="720" />
 <img src="assets/2.jpg" alt="GPU Mod Menu Ingame auf PS5" width="720" />
 <img src="assets/3.jpg" alt="GPU Mod Menu Ingame auf PS5" width="720" />
-# Vice Mod Menu Free (PS5)
+## Vice Mod Menu Free (PS5)
 
 A standalone PS5 payload (`Vice_Mod_Menu.elf`) for **Grand Theft Auto VI** (`PPSA38500`, Version `01.002.001`) on PS5 Firmware `12.20`. Renders a flicker-free **Miami Vice Neon** hardware overlay directly inside the game via a **GPU/DCB render path** (`PACKET3_DMA_DATA` in `DcbSetFlipHook`) with HDR10 & SDR auto-detection, persistent JSON settings, and integrated `VI-Patch` toggles.
 
