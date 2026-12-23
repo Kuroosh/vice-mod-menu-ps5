@@ -76,9 +76,16 @@ all: $(GEN_HDR) $(CAVE_HDR) $(TARGET)
 
 natives: $(GEN_HDR)
 
+# Use the committed native header when the source JSON is unavailable.
+ifneq ($(wildcard $(NATIVES)),)
 $(GEN_HDR): $(NATIVES) $(GEN_PY)
 	@mkdir -p $(dir $@)
 	$(PYTHON) $(GEN_PY) --input $(NATIVES) --output $@
+else
+$(GEN_HDR):
+	@echo "Error: $(GEN_HDR) and $(NATIVES) are missing."
+	@exit 1
+endif
 
 build/cave_stub.o: src/cave_stub.cpp include/cave_ipc.hpp include/font8x8.hpp
 	@mkdir -p $(dir $@)
@@ -105,7 +112,7 @@ else
 endif
 
 clean:
-	rm -rf build $(TARGET) $(GEN_HDR)
+	rm -rf build $(TARGET)
 
 deploy: $(TARGET)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
